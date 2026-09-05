@@ -1,0 +1,18 @@
+pluginManagement {
+    repositories {
+        gradlePluginPortal()
+        maven {
+            name = 'NeoForged'
+            url = 'https://maven.neoforged.net/releases'
+        }
+    }
+}
+
+// Tells Gradle where to fetch a JDK 21 toolchain from when it isn't installed
+// locally. Without this, auto-provisioning still works but Gradle warns that
+// the build may fail in a clean environment.
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+}
+
+rootProject.name = 'FrameGen'

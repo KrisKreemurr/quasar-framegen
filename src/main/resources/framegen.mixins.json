@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "dev.screamix.framegen.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "LevelRendererMixin",
+    "GuiMixin",
+    "GlStateManagerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

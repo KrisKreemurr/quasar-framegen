@@ -2,7 +2,7 @@
 name: "✨ Feature Request"
 about: Suggest an idea or improvement for the mod
 title: Feature
-labels: enhancement
+labels: bug, enhancement
 assignees: ''
 
 ---

@@ -2,7 +2,7 @@
 
 **Frame generation for Minecraft 1.21.1**
 
-Version **1.2.3**
+Version **1.3**
 
 No RTX. No DLSS. No Vulkan renderer. Any GPU from the last decade.
 

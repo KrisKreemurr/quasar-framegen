@@ -35,6 +35,8 @@ public class NeonSlider extends AbstractSliderButton {
 
     private final int min;
     private final int max;
+    /** Non-null for a slider that snaps to a fixed set of values instead of a range. */
+    private final int[] steps;
     private final IntFunction<Component> label;
     private final IntConsumer onChange;
 
@@ -45,9 +47,39 @@ public class NeonSlider extends AbstractSliderButton {
                 max > min ? (double) (clamp(initial, min, max) - min) / (double) (max - min) : 0.0D);
         this.min = min;
         this.max = max;
+        this.steps = null;
         this.label = label;
         this.onChange = onChange;
         updateMessage();
+    }
+
+    /**
+     * A slider with fixed stops rather than a continuous range.
+     *
+     * The handle snaps to the nearest stop as it is dragged, so the setting
+     * cannot be left between two meaningful values -- useful where only certain
+     * numbers are worth having, as with the frame multiplier.
+     */
+    public NeonSlider(int x, int y, int width, int height,
+                      int[] steps, int initial,
+                      IntFunction<Component> label, IntConsumer onChange) {
+        super(x, y, width, height, CommonComponents.EMPTY, indexOf(steps, initial));
+        this.min = steps[0];
+        this.max = steps[steps.length - 1];
+        this.steps = steps;
+        this.label = label;
+        this.onChange = onChange;
+        updateMessage();
+    }
+
+    /** Position of the stop closest to {@code initial}, as a 0..1 slider value. */
+    private static double indexOf(int[] steps, int initial) {
+        if (steps.length < 2) return 0.0D;
+        int best = 0;
+        for (int i = 1; i < steps.length; i++) {
+            if (Math.abs(steps[i] - initial) < Math.abs(steps[best] - initial)) best = i;
+        }
+        return (double) best / (double) (steps.length - 1);
     }
 
     public NeonSlider withTooltip(String translationKey) {
@@ -60,7 +92,13 @@ public class NeonSlider extends AbstractSliderButton {
     }
 
     private int intValue() {
+        if (steps != null) return steps[stepIndex()];
         return min + (int) Math.round(this.value * (max - min));
+    }
+
+    private int stepIndex() {
+        int index = (int) Math.round(this.value * (steps.length - 1));
+        return Math.max(0, Math.min(steps.length - 1, index));
     }
 
     @Override
@@ -71,6 +109,12 @@ public class NeonSlider extends AbstractSliderButton {
 
     @Override
     protected void applyValue() {
+        // Snap the handle itself, not just the reported value: the filled part of
+        // the track is what the player reads, and a handle resting between two
+        // stops would claim a setting that does not exist.
+        if (steps != null && steps.length > 1) {
+            this.value = (double) stepIndex() / (double) (steps.length - 1);
+        }
         if (onChange == null) return;
         onChange.accept(intValue());
     }

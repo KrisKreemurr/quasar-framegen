@@ -19,31 +19,59 @@ package dev.screamix.framegen.client;
 
 import dev.screamix.framegen.FrameGenConfig;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Renderable;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.narration.NarratableEntry;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * FrameGen's options screen, reached from the button added to Video Settings.
+ * FrameGen's settings window.
  *
- * Every control writes straight into {@link FrameGenConfig}'s live fields, so
- * changes are visible on the next frame while the screen is still open. The
- * config file is written once, on close.
+ * Three controls, and nothing else. Frame generation has a dozen knobs behind
+ * it, but only these are decisions a player actually makes: whether it runs, how
+ * many frames it shows, and whether its own readout is in the way. The rest -- reprojection
+ * grid, silhouette threshold, sharpening, diagnostics -- is tuning for a
+ * rendering problem rather than for play, and lives in the config file.
  */
 public class FrameGenScreen extends Screen {
 
-    private static final int ROW_HEIGHT = 24;
-    private static final int WIDGET_WIDTH = 168;
+    /**
+     * The multiplier stops. 5x and 7x are left out deliberately: past 4x the
+     * world already updates far slower than the camera, and the difference
+     * between neighbouring odd values there is not something anyone can see.
+     */
+    private static final int[] MULTIPLIER_STEPS = {2, 3, 4, 6, 8};
+
+    private static final int WINDOW_WIDTH = 292;
+    private static final int TITLE_HEIGHT = 20;
+    private static final int PADDING = 10;
     private static final int WIDGET_HEIGHT = 20;
-    private static final int COLUMN_GAP = 10;
-    private static final int ROWS = 7;
+    private static final int GAP = 8;
+    private static final int LINE_HEIGHT = 10;
+    private static final int CLOSE_SIZE = 14;
+    private static final int CHECK_SIZE = 10;
 
     private final Screen parent;
 
-    private int panelLeft;
-    private int panelTop;
-    private int panelRight;
-    private int panelBottom;
+    /**
+     * Our own copy of what was added. This screen paints its window frame between
+     * the background and the widgets, so it cannot simply call {@code super.render},
+     * and Screen#renderables is private in vanilla.
+     */
+    private final List<Renderable> ownRenderables = new ArrayList<>();
+
+    private List<FormattedCharSequence> hintLines = List.of();
+
+    private int windowLeft;
+    private int windowTop;
+    private int windowRight;
+    private int windowBottom;
+    private int hintTop;
 
     public FrameGenScreen(Screen parent) {
         super(Component.translatable("framegen.screen.title"));
@@ -51,157 +79,82 @@ public class FrameGenScreen extends Screen {
     }
 
     @Override
+    protected <T extends GuiEventListener & Renderable & NarratableEntry> T addRenderableWidget(T widget) {
+        ownRenderables.add(widget);
+        return super.addRenderableWidget(widget);
+    }
+
+    @Override
     protected void init() {
-        int left = this.width / 2 - WIDGET_WIDTH - COLUMN_GAP / 2;
-        int right = this.width / 2 + COLUMN_GAP / 2;
-        int top = Math.max(46, this.height / 2 - 92);
+        ownRenderables.clear();
 
-        panelLeft = left - 14;
-        panelRight = right + WIDGET_WIDTH + 14;
-        panelTop = top - 32;
-        panelBottom = top + ROW_HEIGHT * ROWS + 44;
+        hintLines = this.font.split(Component.translatable("framegen.hint.baseline"),
+                WINDOW_WIDTH - PADDING * 2);
 
-        int l = 0;
-        int r = 0;
+        int windowHeight = TITLE_HEIGHT + PADDING + WIDGET_HEIGHT + GAP
+                + hintLines.size() * LINE_HEIGHT + PADDING;
 
-        // ---- left column: what generation does ----
+        windowLeft = (this.width - WINDOW_WIDTH) / 2;
+        windowTop = Math.max(20, (this.height - windowHeight) / 2);
+        windowRight = windowLeft + WINDOW_WIDTH;
+        windowBottom = windowTop + windowHeight;
 
-        addRenderableWidget(new NeonButton(left, top + ROW_HEIGHT * l++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                enabledLabel(), button -> {
-            FrameGenConfig.setEnabled(!FrameGenConfig.enabled());
-            FrameGenRuntime.invalidate();
-            button.setMessage(enabledLabel());
-        }).withTooltip("framegen.tip.enabled"));
+        // The master switch rides with the title, not with the settings: it is not
+        // one option among them, it decides whether any of them apply.
+        int checkX = windowLeft + PADDING + this.font.width(this.title) + 6;
+        addRenderableWidget(new NeonCheckbox(checkX, windowTop + 5, CHECK_SIZE, this.title,
+                FrameGenConfig::enabled,
+                value -> {
+                    FrameGenConfig.setEnabled(value);
+                    FrameGenRuntime.invalidate();
+                }));
 
-        addRenderableWidget(new NeonSlider(left, top + ROW_HEIGHT * l++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                2, FrameGenConfig.MAX_GENERATED_PER_REAL + 1, FrameGenConfig.multiplier(),
-                value -> Component.translatable("framegen.option.multiplier", value + "x"),
+        addRenderableWidget(new NeonButton(windowRight - PADDING - CLOSE_SIZE, windowTop + 3,
+                CLOSE_SIZE, CLOSE_SIZE, Component.literal("x"), button -> onClose()));
+
+        int row = windowTop + TITLE_HEIGHT + PADDING;
+        int half = (WINDOW_WIDTH - PADDING * 2 - GAP) / 2;
+
+        addRenderableWidget(new NeonSlider(windowLeft + PADDING, row, half, WIDGET_HEIGHT,
+                MULTIPLIER_STEPS, FrameGenConfig.multiplier(),
+                value -> Component.translatable("framegen.option.multiplier", "x" + value),
                 value -> {
                     FrameGenConfig.setGeneratedPerReal(value - 1);
                     FrameGenRuntime.invalidate();
                 }).withTooltip("framegen.tip.multiplier"));
 
-        addRenderableWidget(new NeonSlider(left, top + ROW_HEIGHT * l++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                1, 16, FrameGenConfig.gridStep(),
-                value -> Component.translatable("framegen.option.grid", value),
-                FrameGenConfig::setGridStep).withTooltip("framegen.tip.grid"));
-
-        addRenderableWidget(new NeonSlider(left, top + ROW_HEIGHT * l++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                1, 100, (int) Math.round(FrameGenConfig.edgeThreshold() * 100.0D),
-                value -> Component.translatable("framegen.option.threshold", String.format("%.2f", value / 100.0D)),
-                value -> FrameGenConfig.setEdgeThreshold(value / 100.0D)).withTooltip("framegen.tip.threshold"));
-
-        addRenderableWidget(new NeonSlider(left, top + ROW_HEIGHT * l++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                0, 100, (int) Math.round(FrameGenConfig.sharpness() * 100.0D),
-                value -> Component.translatable("framegen.option.sharpness",
-                        value == 0 ? offText() : String.format("%.2f", value / 100.0D)),
-                value -> FrameGenConfig.setSharpness(value / 100.0D)).withTooltip("framegen.tip.sharpness"));
-
-        addRenderableWidget(new NeonSlider(left, top + ROW_HEIGHT * l++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                0, 80, (int) Math.round(FrameGenConfig.screenLockDistance() * 10.0D),
-                value -> Component.translatable("framegen.option.screenlock",
-                        value == 0 ? offText() : String.format("%.1f", value / 10.0D)),
-                value -> FrameGenConfig.setScreenLockDistance(value / 10.0D)).withTooltip("framegen.tip.screenlock"));
-
-        addRenderableWidget(new NeonSlider(left, top + ROW_HEIGHT * l, WIDGET_WIDTH, WIDGET_HEIGHT,
-                0, 45, (int) Math.round(FrameGenConfig.maxCameraTurn()),
-                value -> Component.translatable("framegen.option.maxturn",
-                        value == 0 ? offText() : value + "°"),
-                value -> FrameGenConfig.setMaxCameraTurn(value)).withTooltip("framegen.tip.maxturn"));
-
-        // ---- right column: when it steps aside, and diagnostics ----
-
-        NeonButton shaderButton = new NeonButton(right, top + ROW_HEIGHT * r++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                shaderLabel(), button -> {
-            FrameGenConfig.setShaderMode(FrameGenConfig.shaderMode().next());
-            FrameGenRuntime.invalidate();
-            button.setMessage(shaderLabel());
-        });
-        shaderButton.active = IrisCompat.isShaderModPresent();
-        addRenderableWidget(shaderButton.withTooltip("framegen.tip.shaders"));
-
-        addRenderableWidget(new NeonSlider(right, top + ROW_HEIGHT * r++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                0, 40, (int) Math.round(FrameGenConfig.pauseAboveSpeed()),
-                value -> Component.translatable("framegen.option.pausespeed",
-                        value == 0 ? offText() : String.valueOf(value)),
-                value -> FrameGenConfig.setPauseAboveSpeed(value)).withTooltip("framegen.tip.pausespeed"));
-
-        addRenderableWidget(new NeonButton(right, top + ROW_HEIGHT * r++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                hudLabel(), button -> {
-            FrameGenConfig.setCacheHud(!FrameGenConfig.cacheHud());
-            HudCache.invalidate();
-            button.setMessage(hudLabel());
-        }).withTooltip("framegen.tip.cachehud"));
-
-        addRenderableWidget(new NeonButton(right, top + ROW_HEIGHT * r++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                chunkLabel(), button -> {
-            FrameGenConfig.setKeepChunkStreaming(!FrameGenConfig.keepChunkStreaming());
-            button.setMessage(chunkLabel());
-        }).withTooltip("framegen.tip.chunkstream"));
-
-        addRenderableWidget(new NeonButton(right, top + ROW_HEIGHT * r++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                overlayLabel(), button -> {
+        addRenderableWidget(new NeonButton(windowLeft + PADDING + half + GAP, row,
+                half, WIDGET_HEIGHT, hudLabel(), button -> {
             FrameGenConfig.setShowOverlay(!FrameGenConfig.showOverlay());
-            button.setMessage(overlayLabel());
-        }).withTooltip("framegen.tip.overlay"));
+            button.setMessage(hudLabel());
+        }));
 
-        addRenderableWidget(new NeonButton(right, top + ROW_HEIGHT * r++, WIDGET_WIDTH, WIDGET_HEIGHT,
-                tintLabel(), button -> {
-            FrameGenConfig.setDebugTint(!FrameGenConfig.debugTint());
-            button.setMessage(tintLabel());
-        }).withTooltip("framegen.tip.tint"));
-
-        addRenderableWidget(new NeonButton(right, top + ROW_HEIGHT * r, WIDGET_WIDTH, WIDGET_HEIGHT,
-                depthLabel(), button -> {
-            FrameGenConfig.setDebugDepth(!FrameGenConfig.debugDepth());
-            button.setMessage(depthLabel());
-        }).withTooltip("framegen.tip.depthview"));
-
-        int buttonRow = top + ROW_HEIGHT * ROWS + 14;
-        addRenderableWidget(new NeonButton(this.width / 2 - 104, buttonRow, 100, WIDGET_HEIGHT,
-                Component.translatable("framegen.button.reset"), button -> {
-            FrameGenConfig.resetDefaults();
-            FrameGenRuntime.invalidate();
-            HudCache.invalidate();
-            rebuildWidgets();
-        }).withTooltip("framegen.tip.reset"));
-
-        addRenderableWidget(new NeonButton(this.width / 2 + 4, buttonRow, 100, WIDGET_HEIGHT,
-                CommonComponents.GUI_DONE, button -> onClose()));
-    }
-
-    private static String offText() {
-        return Component.translatable("options.off").getString();
+        hintTop = row + WIDGET_HEIGHT + GAP;
     }
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         this.renderBackground(graphics, mouseX, mouseY, partialTick);
 
-        graphics.fill(panelLeft, panelTop, panelRight, panelBottom, Neon.PANEL);
-        Neon.outline(graphics, panelLeft, panelTop, panelRight, panelBottom, Neon.ACCENT_DIM);
-        graphics.fill(panelLeft, panelTop, panelRight, panelTop + 1, Neon.ACCENT);
+        // Window body and border.
+        graphics.fill(windowLeft, windowTop, windowRight, windowBottom, Neon.PANEL);
+        Neon.outline(graphics, windowLeft, windowTop, windowRight, windowBottom, Neon.ACCENT);
 
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, panelTop + 10, Neon.ACCENT);
+        // Title bar: its own darker strip, closed off by a rule.
+        graphics.fill(windowLeft + 1, windowTop + 1, windowRight - 1, windowTop + TITLE_HEIGHT, Neon.BODY);
+        graphics.fill(windowLeft + 1, windowTop + TITLE_HEIGHT, windowRight - 1,
+                windowTop + TITLE_HEIGHT + 1, Neon.ACCENT_DIM);
+        graphics.drawString(this.font, this.title, windowLeft + PADDING, windowTop + 6, Neon.ACCENT, false);
 
-        for (var widget : this.renderables) {
+        int y = hintTop;
+        for (FormattedCharSequence line : hintLines) {
+            graphics.drawString(this.font, line, windowLeft + PADDING, y, Neon.HINT, false);
+            y += LINE_HEIGHT;
+        }
+
+        for (Renderable widget : ownRenderables) {
             widget.render(graphics, mouseX, mouseY, partialTick);
         }
-
-        Component note = statusNote();
-        if (note != null) {
-            graphics.drawCenteredString(this.font, note, this.width / 2, panelBottom - 12, Neon.TEXT_DIM);
-        }
-    }
-
-    private Component statusNote() {
-        if (FrameGenConfig.debugDepth()) {
-            return Component.translatable("framegen.note.depthview");
-        }
-        if (!IrisCompat.isShaderModPresent()) {
-            return Component.translatable("framegen.note.noshaders");
-        }
-        return null;
     }
 
     @Override
@@ -212,38 +165,13 @@ public class FrameGenScreen extends Screen {
         }
     }
 
-    // ------------------------------------------------------------------ labels
-
-    private static Component enabledLabel() {
-        return option("framegen.option.enabled", FrameGenConfig.enabled());
-    }
-
-    private static Component overlayLabel() {
-        return option("framegen.option.overlay", FrameGenConfig.showOverlay());
-    }
-
-    private static Component tintLabel() {
-        return option("framegen.option.tint", FrameGenConfig.debugTint());
-    }
-
-    private static Component depthLabel() {
-        return option("framegen.option.depthview", FrameGenConfig.debugDepth());
-    }
-
+    /**
+     * Hides FrameGen's own corner readout -- the multiplier, frame counts and
+     * warp cost. Worded as "hide", so the label reads the same way round as the
+     * thing it does; the stored setting is the opposite, "show".
+     */
     private static Component hudLabel() {
-        return option("framegen.option.cachehud", FrameGenConfig.cacheHud());
-    }
-
-    private static Component chunkLabel() {
-        return option("framegen.option.chunkstream", FrameGenConfig.keepChunkStreaming());
-    }
-
-    private static Component shaderLabel() {
-        return Component.translatable("framegen.option.shaders",
-                Component.translatable(FrameGenConfig.shaderMode().translationKey()));
-    }
-
-    private static Component option(String key, boolean value) {
-        return Component.translatable(key, Component.translatable(value ? "options.on" : "options.off"));
+        return Component.translatable("framegen.option.hidehud",
+                Component.translatable(FrameGenConfig.showOverlay() ? "options.off" : "options.on"));
     }
 }

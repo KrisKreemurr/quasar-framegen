@@ -51,6 +51,19 @@ public class GlStateManagerMixin {
         return HudCache.isCapturing() ? GL11.GL_ONE_MINUS_SRC_ALPHA : value;
     }
 
+    /**
+     * Keeps the alpha channel writable for the duration of the capture.
+     *
+     * Vanilla and rendering mods alike switch alpha writes off for passes where
+     * they cannot matter -- drawing onto an opaque frame, alpha is dead weight.
+     * Anything drawn while it is off lands in the layer with alpha zero, which
+     * composites as an invisible or ghost-transparent HUD.
+     */
+    @ModifyVariable(method = "_colorMask", at = @At("HEAD"), argsOnly = true, index = 3)
+    private static boolean framegen$forceAlphaWrite(boolean alpha) {
+        return HudCache.isCapturing() || alpha;
+    }
+
     @Inject(method = "_blendFunc", at = @At("HEAD"), cancellable = true)
     private static void framegen$splitBlendFunc(int srcFactor, int dstFactor, CallbackInfo ci) {
         if (!HudCache.isCapturing()) return;

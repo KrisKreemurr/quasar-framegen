@@ -96,8 +96,7 @@ public final class ClientEvents {
         // field, which is what our button used to sit on top of.
         event.addListener(new NeonButton(6, screen.height - 26, 100, 20,
                 Component.translatable("framegen.button.open"),
-                button -> Minecraft.getInstance().setScreen(new FrameGenScreen(screen)))
-                .withTooltip("framegen.tip.open"));
+                button -> Minecraft.getInstance().setScreen(new FrameGenScreen(screen))));
 
         if (!loggedButton) {
             loggedButton = true;

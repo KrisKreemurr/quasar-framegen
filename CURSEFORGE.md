@@ -1,7 +1,7 @@
 # FrameGen — CurseForge page copy
 
 Project name: **FrameGen**
-Author: Screamix · Version 1.1.1 · Minecraft 1.21.1 · NeoForge · Client-side
+Author: Screamix · Version 1.2.3 · Minecraft 1.21.1 and 1.20.1 · NeoForge, Fabric and Forge · Client-side
 License: LGPL-3.0-or-later · Source: https://github.com/Screamix1/FrameGen
 
 ---
@@ -66,8 +66,8 @@ If you want more frames while looking around a heavy modpack, this delivers. If 
 
 ### Requirements
 
-- Minecraft 1.21.1
-- NeoForge 21.1.0 or newer
+- Minecraft 1.21.1 or 1.20.1
+- NeoForge, Fabric or Forge
 - Client-side only. Not needed on the server.
 
 ### Compatible with
@@ -128,7 +128,7 @@ That is the honest version. Everything else about it is fast.
 
 ### Requirements
 
-Minecraft **1.21.1** · NeoForge **21.1.0+** · Client-side only
+Minecraft **1.21.1** or **1.20.1** · NeoForge, Fabric or Forge · Client-side only
 
 ---
 

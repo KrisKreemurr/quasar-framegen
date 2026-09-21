@@ -56,6 +56,7 @@ public final class FrameGenRenderer {
     private GlProgram warpProgram;
 
     private int emptyVao;
+    private int savedVao;
     private int historyFbo;
     private int historyColorTex;
     private int historyDepthTex;
@@ -228,8 +229,14 @@ public final class FrameGenRenderer {
         captureProgram.setInt("uSrcColor", UNIT_COLOR);
         captureProgram.setInt("uSrcDepth", UNIT_DEPTH);
 
+        GlDiag.staticInfo(width, height, historyColorTex, historyDepthTex, historyFbo);
+        GlDiag.state("capture");
+        GlDiag.errors("capture/before");
+
         GL30.glBindVertexArray(emptyVao);
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+
+        GlDiag.errors("capture/after");
 
         GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, previousFbo);
         GlStateManager._viewport(viewportX, viewportY, viewportW, viewportH);
@@ -276,14 +283,20 @@ public final class FrameGenRenderer {
         backgroundProgram.setFloat("uPassthrough", passthrough && !debugDepth ? 1.0f : 0.0f);
         backgroundProgram.setFloat("uNearLock", nearLock);
         backgroundProgram.setVec2("uNearFar", near, far);
+
+        GlDiag.state("warp/background");
+        GlDiag.errors("warp/background-before");
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+        GlDiag.errors("warp/background-after");
 
         // A pixel-exact passthrough needs no parallax pass at all, which also
         // makes a motionless camera the cheapest case rather than the same
         // price as a moving one.
         if (passthrough && !debugDepth) {
+            GlDiag.frameInfo(0, 0, near, far, deltaX, deltaY, deltaZ, true, debugDepth);
             restoreVanillaState();
             endTimer();
+            GlDiag.endFrame();
             return;
         }
 
@@ -313,7 +326,11 @@ public final class FrameGenRenderer {
         warpProgram.setVec2("uTexel", 1.0f / Math.max(1, width), 1.0f / Math.max(1, height));
         warpProgram.setFloat("uDebugDepth", debugDepth ? 1.0f : 0.0f);
 
+        GlDiag.frameInfo(gridX, gridY, near, far, deltaX, deltaY, deltaZ, false, debugDepth);
+        GlDiag.state("warp/grid");
+        GlDiag.errors("warp/grid-before");
         GL31.glDrawArraysInstanced(GL11.GL_TRIANGLES, 0, gridX * 6, gridY);
+        GlDiag.errors("warp/grid-after");
 
         // Hand the depth buffer back the way vanilla would have left it. We only
         // needed depth to resolve occlusion between warp triangles; leaving world
@@ -326,6 +343,7 @@ public final class FrameGenRenderer {
 
         restoreVanillaState();
         endTimer();
+        GlDiag.endFrame();
     }
 
     // ------------------------------------------------------------------- timing
@@ -369,6 +387,12 @@ public final class FrameGenRenderer {
     // ------------------------------------------------------------------- state
 
     private void beginOffscreenState() {
+        // Minecraft runs on a core profile, where vertex array object 0 does not
+        // exist. Binding it makes every following draw fail with
+        // GL_INVALID_OPERATION "Array object is not active" -- ours and vanilla's
+        // alike. Remember what was bound and put it back instead.
+        savedVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
+
         RenderSystem.disableBlend();
         RenderSystem.disableCull();
         RenderSystem.disableScissor();
@@ -379,7 +403,7 @@ public final class FrameGenRenderer {
 
     /** Puts state back to the baseline vanilla re-establishes before its own draws. */
     private void restoreVanillaState() {
-        GL30.glBindVertexArray(0);
+        GL30.glBindVertexArray(savedVao);
         GL20.glUseProgram(0);
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL11.GL_LEQUAL);

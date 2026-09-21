@@ -7,7 +7,15 @@ version = project.mod_version
 group = project.mod_group
 
 base {
-    archivesName = project.mod_id
+    // Releases are published as <id>-<version>-<loader>-<mc>.jar, so that a
+    // download is identifiable from its file name alone.
+    archivesName = "${project.mod_id}-${project.mod_version}-${project.loader_name}-${project.minecraft_version}"
+}
+
+// The name above already carries the version; without this Gradle appends it a
+// second time.
+tasks.withType(Jar).configureEach {
+    archiveVersion = ''
 }
 
 java {

@@ -65,6 +65,7 @@ public final class FrameGenConfig {
     private static final ModConfigSpec.BooleanValue SHOW_OVERLAY;
     private static final ModConfigSpec.BooleanValue DEBUG_TINT;
     private static final ModConfigSpec.BooleanValue DEBUG_DEPTH;
+    private static final ModConfigSpec.BooleanValue DIAGNOSTICS;
 
     // Live values.
     private static boolean mirrored;
@@ -76,7 +77,7 @@ public final class FrameGenConfig {
     private static boolean keepChunkStreaming = true;
     private static boolean cacheHud = true;
     private static double pauseAboveSpeed = 0.0D;
-    private static double maxCameraTurn = 0.0D;
+    private static double maxCameraTurn = 4.0D;
     private static int gridStep = 3;
     private static double edgeThreshold = 0.15D;
     private static double screenLockDistance = 0.8D;
@@ -84,6 +85,7 @@ public final class FrameGenConfig {
     private static boolean showOverlay = true;
     private static boolean debugTint = false;
     private static boolean debugDepth = false;
+    private static boolean diagnostics = false;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -137,8 +139,9 @@ public final class FrameGenConfig {
                 .comment("Stop generating once the camera has turned more than this many degrees",
                         "since the captured frame. Rotation exposes a strip of screen the capture",
                         "never contained and nothing can fill it correctly, so this bounds how much",
-                        "of the border gets invented. 0 disables it; 3 is a good starting point.")
-                .defineInRange("maxCameraTurnDegrees", 0.0D, 0.0D, 45.0D);
+                        "of the border gets invented. 0 disables it entirely; 4 is the shipped default,",
+                        "and the single most effective control over smearing during fast turns.")
+                .defineInRange("maxCameraTurnDegrees", 4.0D, 0.0D, 45.0D);
         builder.pop();
 
         builder.comment("Reprojection quality vs cost").push("quality");
@@ -181,6 +184,11 @@ public final class FrameGenConfig {
                         "screen means depth capture is not working and only rotation can be",
                         "reprojected correctly.")
                 .define("showDepthBuffer", false);
+        DIAGNOSTICS = builder
+                .comment("Log the GPU state of the next few synthesised frames, then stop.",
+                        "For chasing rendering bugs: framebuffer completeness, viewport, scissor box",
+                        "and the GL error queue after every draw. Also switchable in game.")
+                .define("logGlDiagnostics", false);
         builder.pop();
 
         SPEC = builder.build();
@@ -199,7 +207,7 @@ public final class FrameGenConfig {
         keepChunkStreaming = true;
         cacheHud = true;
         pauseAboveSpeed = 0.0D;
-        maxCameraTurn = 0.0D;
+        maxCameraTurn = 4.0D;
         gridStep = 3;
         edgeThreshold = 0.15D;
         screenLockDistance = 0.8D;
@@ -207,6 +215,7 @@ public final class FrameGenConfig {
         showOverlay = true;
         debugTint = false;
         debugDepth = false;
+        diagnostics = false;
     }
 
     private static void mirror() {
@@ -227,6 +236,7 @@ public final class FrameGenConfig {
         showOverlay = SHOW_OVERLAY.get();
         debugTint = DEBUG_TINT.get();
         debugDepth = DEBUG_DEPTH.get();
+        diagnostics = DIAGNOSTICS.get();
         mirrored = true;
     }
 
@@ -249,6 +259,7 @@ public final class FrameGenConfig {
         SHOW_OVERLAY.set(showOverlay);
         DEBUG_TINT.set(debugTint);
         DEBUG_DEPTH.set(debugDepth);
+        DIAGNOSTICS.set(diagnostics);
         SPEC.save();
     }
 
@@ -407,5 +418,22 @@ public final class FrameGenConfig {
     public static void setDebugTint(boolean value) {
         mirror();
         debugTint = value;
+    }
+
+    /**
+     * Writes the GPU pipeline state of the next few synthesised frames to the
+     * game log: bound framebuffer and whether it is complete, viewport, scissor
+     * box, history textures, and the GL error queue after every draw. Off unless
+     * someone is chasing a rendering bug, and it stops on its own after a few
+     * frames so a forgotten switch cannot fill a log file.
+     */
+    public static boolean diagnostics() {
+        mirror();
+        return diagnostics;
+    }
+
+    public static void setDiagnostics(boolean value) {
+        mirror();
+        diagnostics = value;
     }
 }

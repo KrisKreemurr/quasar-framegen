@@ -34,6 +34,9 @@ public final class Neon {
     public static final int TEXT = 0xFFA8FFAC;
     public static final int TEXT_DIM = 0xFF669969;
 
+    /** Deliberately outside the green family: secondary, not another control. */
+    public static final int HINT = 0xFF8A8A8A;
+
     public static final int GLOW_SOFT = 0x227FFF84;
     public static final int GLOW_STRONG = 0x447FFF84;
 

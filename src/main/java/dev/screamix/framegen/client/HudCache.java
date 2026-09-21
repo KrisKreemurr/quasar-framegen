@@ -65,7 +65,8 @@ public final class HudCache {
 
     /** @return true if the cached layer can stand in for a fresh HUD render. */
     public static boolean canReuse() {
-        return FrameGenConfig.cacheHud() && valid && !broken && layerTex != 0;
+        return FrameGenConfig.cacheHud() && valid && !broken && layerTex != 0
+                && Minecraft.getInstance().screen == null;
     }
 
     public static boolean isCapturing() {
@@ -97,6 +98,11 @@ public final class HudCache {
         // texture attached to Minecraft's framebuffer forever. Recover first.
         if (capturing) abortCapture();
         if (broken || !FrameGenConfig.cacheHud()) return;
+
+        // Never cache while a screen is open. Nothing to gain -- frame rate does
+        // not matter in a menu -- and plenty to lose: a modded screen that rebinds
+        // render targets mid-frame ends up drawn into the layer and never seen.
+        if (Minecraft.getInstance().screen != null) return;
 
         RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
         if (!ensureResources(target.width, target.height)) return;
@@ -189,9 +195,13 @@ public final class HudCache {
         GlStateManager._bindTexture(layerTex);
         compositeProgram.setInt("uHud", 0);
 
+        // Same trap: binding vertex array object 0 on a core profile breaks every
+        // draw that follows the composite -- including an open screen, which is
+        // how a shader-pack menu ends up never appearing.
+        int previousVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
         GL30.glBindVertexArray(emptyVao);
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
-        GL30.glBindVertexArray(0);
+        GL30.glBindVertexArray(previousVao);
         GL20.glUseProgram(0);
 
         RenderSystem.defaultBlendFunc();

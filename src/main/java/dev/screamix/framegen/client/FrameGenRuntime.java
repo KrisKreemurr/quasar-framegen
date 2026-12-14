@@ -81,7 +81,6 @@ public final class FrameGenRuntime {
      */
     public static boolean decide(CameraRenderState camera) {
         currentFrameGenerated = false;
-        SelfDraw.newFrame();
         tickStats();
         if (!isEnabled()) {
             historyValid = false;
@@ -153,9 +152,8 @@ public final class FrameGenRuntime {
         RENDERER.warp(target, prevViewProjection, prevInvViewProjection, scratchViewProjection, scratchInvViewProjection,
                 dx, dy, dz, FrameGenConfig.gridStep(), (float) FrameGenConfig.edgeThreshold(),
                 (float) FrameGenConfig.sharpness(), still, FrameGenConfig.debugTint(), FrameGenConfig.debugDepth(),
-                selfOk && !SelfDraw.active() ? selfBox : null, mx, my, mz);
+                selfOk ? selfBox : null, mx, my, mz);
         warpMsSum += RENDERER.getLastWarpMillis();
-        SelfDraw.drawFresh(camera);
         consecutiveGenerated++;
         generatedFramesInWindow++;
     }
@@ -163,15 +161,6 @@ public final class FrameGenRuntime {
     /** GameRenderer.render3dHud HEAD on a real frame: world drawn, hand not yet. */
     public static void captureFrame(CameraRenderState camera, Matrix4f projection) {
         if (currentFrameGenerated) return; // the hand of a synthesised frame
-        try {
-            captureInner(camera, projection);
-        } finally {
-            // your own player, kept out of the world pass: drawn now, after the history (which must not contain it)
-            SelfDraw.drawDeferred(camera);
-        }
-    }
-
-    private static void captureInner(CameraRenderState camera, Matrix4f projection) {
         realFramesInWindow++;
         if (!isEnabled()) {
             historyValid = false;

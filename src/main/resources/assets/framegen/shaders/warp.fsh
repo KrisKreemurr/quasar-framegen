@@ -12,6 +12,9 @@ layout(std140) uniform WarpUniforms {
     vec4 uDelta;
     vec4 uParams;
     vec4 uTexel;
+    vec4 uBoxMin;
+    vec4 uBoxMax;
+    vec4 uSelfMove;
 };
 
 layout(location = 0) in vec2 vUv;

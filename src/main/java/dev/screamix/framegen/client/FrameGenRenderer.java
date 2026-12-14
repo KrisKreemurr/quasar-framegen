@@ -255,7 +255,8 @@ public final class FrameGenRenderer {
                      Matrix4f viewProjection, Matrix4f invViewProjection,
                      float deltaX, float deltaY, float deltaZ,
                      int gridStep, float edgeThreshold, float sharpen,
-                     boolean passthrough, boolean tint, boolean debugDepth) {
+                     boolean passthrough, boolean tint, boolean debugDepth,
+                     float[] selfBox, float selfMoveX, float selfMoveY, float selfMoveZ) {
         long t0 = System.nanoTime();
         GpuDevice device = RenderSystem.getDevice();
         CommandEncoder encoder = device.createCommandEncoder();
@@ -266,7 +267,7 @@ public final class FrameGenRenderer {
 
         GpuBufferSlice uniforms, quad;
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            ByteBuffer ub = stack.calloc(320);
+            ByteBuffer ub = stack.calloc(352);
             prevInvViewProjection.get(0, ub);
             viewProjection.get(64, ub);
             invViewProjection.get(128, ub);
@@ -277,6 +278,12 @@ public final class FrameGenRenderer {
             float gx = Math.max(1, (width + gridStep - 1) / Math.max(1, gridStep));
             float gy = Math.max(1, (height + gridStep - 1) / Math.max(1, gridStep));
             ub.putFloat(288, 1f / width).putFloat(292, 1f / height).putFloat(296, 1f / gx).putFloat(300, 1f / gy);
+            // your own player's box at the captured frame, and how far it moved since (its pixels move with it)
+            if (selfBox != null) {
+                ub.putFloat(304, selfBox[0]).putFloat(308, selfBox[1]).putFloat(312, selfBox[2]).putFloat(316, 1f);
+                ub.putFloat(320, selfBox[3]).putFloat(324, selfBox[4]).putFloat(328, selfBox[5]);
+                ub.putFloat(336, selfMoveX).putFloat(340, selfMoveY).putFloat(344, selfMoveZ);
+            }
             uniforms = encoder.transientMemory().uploadGpu(ub, 256, GpuBuffer.USAGE_UNIFORM);
             quad = encoder.transientMemory().uploadGpu(quad(stack), 16, GpuBuffer.USAGE_VERTEX);
         }

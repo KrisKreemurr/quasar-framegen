@@ -16,6 +16,9 @@ layout(std140) uniform WarpUniforms {
     vec4 uDelta;
     vec4 uParams;
     vec4 uTexel;
+    vec4 uBoxMin;
+    vec4 uBoxMax;
+    vec4 uSelfMove;
 };
 
 // grid point in texture space (0..1); one vertex buffer per resolution and grid step
@@ -29,6 +32,16 @@ const float SKY = 1.0e-6;
 vec3 unprojectPrev(vec2 uv, float d) {
     vec4 p = uPrevInvVP * vec4(uv * 2.0 - 1.0, d, 1.0);
     return p.xyz / p.w;
+}
+
+// Where a captured (previous camera-relative) point is now, in current camera-relative space. The world stays where
+// it was; points on your own player (inside its padded box) moved with you since the captured frame.
+vec3 movedNow(vec3 prevRel) {
+    vec3 p = prevRel + uDelta.xyz;
+    if (uBoxMin.w > 0.5 && all(greaterThanEqual(prevRel, uBoxMin.xyz)) && all(lessThanEqual(prevRel, uBoxMax.xyz))) {
+        p += uSelfMove.xyz;
+    }
+    return p;
 }
 
 void main() {
@@ -48,6 +61,6 @@ void main() {
     vEdge = rel > uDelta.w ? 1.0 : 0.0;
 
     // sky has no meaningful parallax; translating it only amplifies float error far out
-    vec3 world = d > SKY ? pos + uDelta.xyz : pos;
+    vec3 world = d > SKY ? movedNow(pos) : pos;
     gl_Position = uNewVP * vec4(world, 1.0);
 }

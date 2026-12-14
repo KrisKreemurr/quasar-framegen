@@ -60,6 +60,10 @@ public final class FrameGenRuntime {
     private static long prevCaptureNanos;
     private static float prevYaw, prevPitch;
     private static Object historyLevel;
+    // your own player at the captured frame: its box relative to the camera then, and its position
+    private static final float[] selfBox = new float[6];
+    private static boolean selfValid;
+    private static double prevSelfX, prevSelfY, prevSelfZ;
 
     private static long statWindowStart;
     private static int realFramesInWindow, generatedFramesInWindow;
@@ -134,10 +138,21 @@ public final class FrameGenRuntime {
         float dx = (float) (prevCamX - camPos.x), dy = (float) (prevCamY - camPos.y), dz = (float) (prevCamZ - camPos.z);
         scratchViewProjection.set(projection).mul(camera.viewRotationMatrix);
         scratchInvViewProjection.set(scratchViewProjection).invert();
-        boolean still = dx == 0f && dy == 0f && dz == 0f && sameTransform(prevViewProjection, scratchViewProjection);
+        float mx = 0f, my = 0f, mz = 0f;
+        net.minecraft.world.entity.Entity self = mc.getCameraEntity();
+        boolean selfOk = selfValid && self != null;
+        if (selfOk) {
+            Vec3 now = self.getPosition(mc.getDeltaTracker().getGameTimeDeltaPartialTick(false));
+            mx = (float) (now.x - prevSelfX);
+            my = (float) (now.y - prevSelfY);
+            mz = (float) (now.z - prevSelfZ);
+        }
+        boolean still = dx == 0f && dy == 0f && dz == 0f && mx == 0f && my == 0f && mz == 0f
+                && sameTransform(prevViewProjection, scratchViewProjection);
         RENDERER.warp(target, prevViewProjection, prevInvViewProjection, scratchViewProjection, scratchInvViewProjection,
                 dx, dy, dz, FrameGenConfig.gridStep(), (float) FrameGenConfig.edgeThreshold(),
-                (float) FrameGenConfig.sharpness(), still, FrameGenConfig.debugTint(), FrameGenConfig.debugDepth());
+                (float) FrameGenConfig.sharpness(), still, FrameGenConfig.debugTint(), FrameGenConfig.debugDepth(),
+                selfOk ? selfBox : null, mx, my, mz);
         warpMsSum += RENDERER.getLastWarpMillis();
         consecutiveGenerated++;
         generatedFramesInWindow++;
@@ -169,6 +184,25 @@ public final class FrameGenRuntime {
         historyLevel = mc.level;
         historyValid = true;
         consecutiveGenerated = 0;
+        // Your own avatar (third person, or a first-person body) moves with you, not with the world: remember its box
+        // so the warp moves its pixels along (else it slides back on every generated frame and jitters). Padded for
+        // hair, wings and other avatar parts; not below the feet, so the ground under you stays world.
+        net.minecraft.world.entity.Entity self = mc.getCameraEntity();
+        selfValid = false;
+        if (self != null) {
+            Vec3 p = self.getPosition(mc.getDeltaTracker().getGameTimeDeltaPartialTick(false));
+            double w = self.getBbWidth() * 0.5 + 0.6, h = self.getBbHeight() + 0.5;
+            selfBox[0] = (float) (p.x - w - prevCamX);
+            selfBox[1] = (float) (p.y + 0.02 - prevCamY);
+            selfBox[2] = (float) (p.z - w - prevCamZ);
+            selfBox[3] = (float) (p.x + w - prevCamX);
+            selfBox[4] = (float) (p.y + h - prevCamY);
+            selfBox[5] = (float) (p.z + w - prevCamZ);
+            prevSelfX = p.x;
+            prevSelfY = p.y;
+            prevSelfZ = p.z;
+            selfValid = true;
+        }
     }
 
     /** True when the two view-projections are identical to within float noise. */

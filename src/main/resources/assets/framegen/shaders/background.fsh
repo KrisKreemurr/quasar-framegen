@@ -17,6 +17,9 @@ layout(std140) uniform WarpUniforms {
     vec4 uDelta;       // xyz: previous camera position - current camera position; w: silhouette threshold
     vec4 uParams;      // x: sharpen, y: passthrough, z: tint, w: debug depth
     vec4 uTexel;       // xy: 1 / size; zw: one grid cell in texture space
+    vec4 uBoxMin;      // your own player's box at the captured frame (camera-relative, padded); w: 1 = use it
+    vec4 uBoxMax;      // xyz: box max; w unused
+    vec4 uSelfMove;    // xyz: how far your player moved since the captured frame
 };
 
 layout(location = 0) in vec2 vUv;
@@ -36,6 +39,16 @@ vec2 edgeSample(vec2 uv) {
 vec3 unprojectPrev(vec2 uv, float d) {
     vec4 p = uPrevInvVP * vec4(uv * 2.0 - 1.0, d, 1.0);
     return p.xyz / p.w;
+}
+
+// Where a captured (previous camera-relative) point is now, in current camera-relative space. The world stays where
+// it was; points on your own player (inside its padded box) moved with you since the captured frame.
+vec3 movedNow(vec3 prevRel) {
+    vec3 p = prevRel + uDelta.xyz;
+    if (uBoxMin.w > 0.5 && all(greaterThanEqual(prevRel, uBoxMin.xyz)) && all(lessThanEqual(prevRel, uBoxMax.xyz))) {
+        p += uSelfMove.xyz;
+    }
+    return p;
 }
 
 void main() {
@@ -63,7 +76,7 @@ void main() {
     for (int i = 0; i < 2; i++) {
         float d = textureLod(HistDepth, uv, 0.0).r;
         if (d <= SKY) break; // sky has no parallax
-        vec4 landedClip = uNewVP * vec4(unprojectPrev(uv, d) + uDelta.xyz, 1.0);
+        vec4 landedClip = uNewVP * vec4(movedNow(unprojectPrev(uv, d)), 1.0);
         if (landedClip.w <= 0.0001) break;
         vec2 landed = (landedClip.xy / landedClip.w) * 0.5 + 0.5;
         uv = edgeSample(uv + (vUv - landed));

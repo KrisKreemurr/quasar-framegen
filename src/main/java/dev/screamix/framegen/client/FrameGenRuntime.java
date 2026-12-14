@@ -259,11 +259,17 @@ public final class FrameGenRuntime {
         }
     }
 
-    /** One line for the F3 screen. */
+    /**
+     * One line for the F3 screen. The total is vanilla's own frame counter (each shown frame once); our counts only
+     * give the real/generated split (they ran high in the pack, likely parts of a frame re-run for portal views).
+     */
     public static String f3Line() {
         if (!isEnabled()) return "FrameGen: off (" + (FrameGenConfig.enabled() ? "toggled off" : "disabled in config") + ")";
+        int total = Minecraft.getInstance().getFps();
+        int counted = realFps + generatedFps;
+        int gen = counted > 0 ? Math.round(total * (generatedFps / (float) counted)) : 0;
         return String.format(Locale.ROOT, "FrameGen %dx: %d real + %d generated = %d fps%s",
-                FrameGenConfig.multiplier(), realFps, generatedFps, realFps + generatedFps,
+                FrameGenConfig.multiplier(), total - gen, gen, total,
                 warpMsShown >= 0 ? String.format(Locale.ROOT, ", warp %.3f ms CPU", warpMsShown) : "");
     }
 }

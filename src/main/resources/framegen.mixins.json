@@ -4,9 +4,7 @@
   "package": "dev.screamix.framegen.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "LevelRendererMixin",
-    "GuiMixin",
-    "GlStateManagerMixin"
+    "GameRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

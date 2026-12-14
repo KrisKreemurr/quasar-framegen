@@ -1,0 +1,41 @@
+# Quasar MC: builds the NeoForge 26.4 jar on every push and checks that the Vulkan shaders compile.
+name: Build (NeoForge 26.4)
+on: [pull_request, push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compile shaders (glslc, Vulkan; Minecraft compiles them at game start, so this is the only early check)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq glslc >/dev/null
+          cd src/main/resources/assets/framegen/shaders
+          for f in *.vsh; do glslc -fshader-stage=vert -fauto-bind-uniforms -fauto-map-locations --target-env=vulkan1.2 "$f" -o /tmp/"$f".spv; done
+          for f in *.fsh; do glslc -fshader-stage=frag -fauto-bind-uniforms -fauto-map-locations --target-env=vulkan1.2 "$f" -o /tmp/"$f".spv; done
+          echo "shaders OK"
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 25
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Build
+        run: ./gradlew build --stacktrace
+
+      - name: Upload jar
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quasar-framegen-neoforge
+          path: build/libs/*.jar

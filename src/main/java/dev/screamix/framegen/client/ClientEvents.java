@@ -1,6 +1,7 @@
 /*
  * FrameGen -- frame generation for Minecraft via depth reprojection.
  * Copyright (C) 2026 Screamix
+ * Vulkan / Minecraft 26.4 port for Quasar MC (2026).
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -19,133 +20,63 @@ package dev.screamix.framegen.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import dev.screamix.framegen.FrameGen;
-import dev.screamix.framegen.FrameGenConfig;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.components.debug.DebugGroup;
+import net.minecraft.client.gui.components.debug.DebugScreenDisplayer;
+import net.minecraft.client.gui.components.debug.DebugScreenEntry;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
-import net.neoforged.neoforge.client.event.RenderGuiEvent;
-import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
-import net.neoforged.neoforge.client.event.ScreenEvent;
-import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.event.level.LevelEvent;
-import org.lwjgl.glfw.GLFW;
+import org.jetbrains.annotations.Nullable;
 
+/**
+ * Key binding (F9: toggle) and the F3 line. The original's settings screen (F10, neon widgets) is not ported yet:
+ * settings live in config/framegen-client.toml.
+ */
 public final class ClientEvents {
 
-    /**
-     * Matched by simple class name rather than {@code instanceof}: the options
-     * screens moved package between 1.20 and 1.21, and a wrong import would be a
-     * build failure rather than a missing button. The keybind below is the
-     * guaranteed way in regardless.
-     */
-    private static final String VIDEO_SETTINGS_CLASS = "VideoSettingsScreen";
+    public static final KeyMapping.Category CATEGORY =
+            KeyMapping.Category.register(Identifier.fromNamespaceAndPath(FrameGen.MODID, "framegen"));
 
-    public static final KeyMapping TOGGLE_KEY = new KeyMapping(
-            "key.framegen.toggle",
-            InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_F9,
-            "key.categories.framegen");
-
-    public static final KeyMapping SETTINGS_KEY = new KeyMapping(
-            "key.framegen.settings",
-            InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_F10,
-            "key.categories.framegen");
-
-    private static boolean loggedButton;
+    public static final KeyMapping TOGGLE_KEY = new KeyMapping("key.framegen.toggle",
+            InputConstants.Type.KEYBOARD, InputConstants.KEY_F9, CATEGORY);
 
     private ClientEvents() {}
 
     public static void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
         event.register(TOGGLE_KEY);
-        event.register(SETTINGS_KEY);
     }
 
     public static void onClientTickPost(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
-
         boolean toggled = false;
         while (TOGGLE_KEY.consumeClick()) {
             FrameGenRuntime.toggle();
             toggled = true;
         }
-        if (toggled && mc.gui != null) {
-            mc.gui.setOverlayMessage(
-                    Component.translatable(FrameGenRuntime.isRuntimeEnabled()
-                            ? "framegen.message.on"
-                            : "framegen.message.off"),
-                    false);
-        }
-
-        while (SETTINGS_KEY.consumeClick()) {
-            if (mc.screen == null) {
-                mc.setScreen(new FrameGenScreen(null));
-            }
-        }
-    }
-
-    public static void onScreenInitPost(ScreenEvent.Init.Post event) {
-        Screen screen = event.getScreen();
-        if (!VIDEO_SETTINGS_CLASS.equals(screen.getClass().getSimpleName())) return;
-
-        // Bottom-left: the only corner both the vanilla screen and Sodium's
-        // replacement leave empty. The top-left is where Sodium puts its search
-        // field, which is what our button used to sit on top of.
-        event.addListener(new NeonButton(6, screen.height - 26, 100, 20,
-                Component.translatable("framegen.button.open"),
-                button -> Minecraft.getInstance().setScreen(new FrameGenScreen(screen))));
-
-        if (!loggedButton) {
-            loggedButton = true;
-            FrameGen.LOGGER.info("FrameGen: settings button attached to {}", screen.getClass().getName());
-        }
-    }
-
-    public static void onRenderGuiPost(RenderGuiEvent.Post event) {
-        if (!FrameGenConfig.showOverlay()) return;
-
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null || mc.font == null || mc.gui == null) return;
-        // Options#renderDebug is gone in 1.21; the F3 state lives on the overlay itself.
-        if (mc.gui.getDebugOverlay().showDebugScreen()) return;
-
-        int real = FrameGenRuntime.getRealFps();
-        int generated = FrameGenRuntime.getGeneratedFps();
-
-        String line;
-        int colour;
-        if (FrameGenRuntime.isSuppressedByShaders()) {
-            line = "FrameGen  off (shader pack active)";
-            colour = Neon.TEXT_DIM;
-        } else if (FrameGenRuntime.isEnabled()) {
-            double warpMs = FrameGenRuntime.getWarpMillis();
-            line = "FrameGen " + FrameGenConfig.multiplier() + "x  "
-                    + real + " real + " + generated + " gen = " + (real + generated) + " fps"
-                    + (warpMs >= 0.0 ? String.format("   warp %.2f ms", warpMs) : "");
-            colour = Neon.ACCENT;
-        } else {
-            line = "FrameGen  off";
-            colour = Neon.TEXT_DIM;
-        }
-
-        event.getGuiGraphics().drawString(mc.font, line, 4, 4, colour);
-    }
-
-    /**
-     * Keeps the full-screen camera effects out of the cached layer. They blend
-     * against the frame itself, so they only make sense drawn straight onto it --
-     * GuiMixin renders them separately on every frame.
-     */
-    public static void onRenderGuiLayerPre(RenderGuiLayerEvent.Pre event) {
-        if (HudCache.isCapturing() && VanillaGuiLayers.CAMERA_OVERLAYS.equals(event.getName())) {
-            event.setCanceled(true);
+        if (toggled && mc.player != null) {
+            mc.player.sendOverlayMessage(Component.translatable(FrameGenRuntime.isRuntimeEnabled()
+                    ? "framegen.message.on" : "framegen.message.off"));
         }
     }
 
     public static void onLevelUnload(LevelEvent.Unload event) {
         FrameGenRuntime.invalidate();
+    }
+
+    /** F3 line (26.4: F3 text is grouped; FrameGen gets its own titled group). */
+    public static final class DebugEntry implements DebugScreenEntry {
+        private static final DebugGroup GROUP = DebugGroup.Builder.titled("FrameGen").withAccentColor(0x55FFFF).build();
+
+        @Override
+        public void display(DebugScreenDisplayer displayer, @Nullable Level level, @Nullable LevelChunk a, @Nullable LevelChunk b) {
+            displayer.addToGroup(GROUP, FrameGenRuntime.f3Line());
+        }
     }
 }

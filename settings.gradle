@@ -12,7 +12,7 @@ pluginManagement {
 // locally. Without this, auto-provisioning still works but Gradle warns that
 // the build may fail in a clean environment.
 plugins {
-    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
 }
 
-rootProject.name = 'FrameGen'
+rootProject.name = 'quasar-framegen'

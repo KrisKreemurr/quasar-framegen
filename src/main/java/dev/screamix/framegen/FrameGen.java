@@ -1,6 +1,7 @@
 /*
  * FrameGen -- frame generation for Minecraft via depth reprojection.
  * Copyright (C) 2026 Screamix
+ * Vulkan / Minecraft 26.4 port for Quasar MC (2026).
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -37,13 +38,15 @@ public final class FrameGen {
         container.registerConfig(ModConfig.Type.CLIENT, FrameGenConfig.SPEC);
 
         modBus.addListener(ClientEvents::onRegisterKeyMappings);
+        // 26.4: F3 entries are a client registry, filled through the normal RegisterEvent
+        modBus.addListener(net.neoforged.neoforge.registries.RegisterEvent.class, e -> e.register(
+                net.minecraft.client.core.registries.ClientRegistries.DEBUG_SCREEN_ENTRY,
+                net.minecraft.resources.Identifier.fromNamespaceAndPath(MODID, "framegen"),
+                ClientEvents.DebugEntry::new));
 
         NeoForge.EVENT_BUS.addListener(ClientEvents::onClientTickPost);
-        NeoForge.EVENT_BUS.addListener(ClientEvents::onRenderGuiPost);
         NeoForge.EVENT_BUS.addListener(ClientEvents::onLevelUnload);
-        NeoForge.EVENT_BUS.addListener(ClientEvents::onScreenInitPost);
-        NeoForge.EVENT_BUS.addListener(ClientEvents::onRenderGuiLayerPre);
 
-        LOGGER.info("FrameGen loaded");
+        LOGGER.info("FrameGen (Quasar MC, Vulkan / 26.4) loaded");
     }
 }

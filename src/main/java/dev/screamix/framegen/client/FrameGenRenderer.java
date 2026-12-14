@@ -1,6 +1,7 @@
 /*
  * FrameGen -- frame generation for Minecraft via depth reprojection.
  * Copyright (C) 2026 Screamix
+ * Vulkan / Minecraft 26.4 port for Quasar MC (2026).
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -17,406 +18,296 @@
  */
 package dev.screamix.framegen.client;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.device.GpuDevice;
+import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+import com.mojang.renderpearl.api.pipeline.PolygonMode;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+import com.mojang.renderpearl.api.pipeline.UniformType;
+import com.mojang.renderpearl.api.textures.AddressMode;
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.screamix.framegen.FrameGen;
+import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
-import org.lwjgl.opengl.GL;
-import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL15;
-import org.lwjgl.opengl.GL12;
-import org.lwjgl.opengl.GL13;
-import org.lwjgl.opengl.GL20;
-import org.lwjgl.opengl.GL30;
-import org.lwjgl.opengl.GL31;
-import org.lwjgl.opengl.GL33;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
-import java.nio.IntBuffer;
+import java.nio.ByteBuffer;
+import java.util.Optional;
+import java.util.OptionalDouble;
 
 /**
- * All OpenGL owned by the mod: the history buffers, the capture pass and the
- * two reprojection passes.
+ * All GPU work owned by the mod (Minecraft 26.4, Mojang's Vulkan backend): the history copies of the last real frame,
+ * and the two reprojection passes that draw a synthesised frame into the main target.
  *
- * Every call here must happen on the render thread while Minecraft's context is
- * current -- which is guaranteed, since the only entry points are inside
- * LevelRenderer#renderLevel.
+ * <p>The original drew with raw OpenGL 3.2; here the same passes are render pipelines. The capture is a texture copy
+ * for colour and a small shader pass for depth (into R32), the background layer is a full-screen draw without depth,
+ * and the grid warp draws a static grid vertex buffer against the main depth (reverse Z: nearer = larger, so GREATER).
+ * Render thread only.</p>
  */
 public final class FrameGenRenderer {
 
-    private static final int UNIT_COLOR = 0;
-    private static final int UNIT_DEPTH = 1;
-
-    private boolean initialised;
     private boolean broken;
 
-    private GlProgram captureProgram;
-    private GlProgram backgroundProgram;
-    private GlProgram warpProgram;
+    private RenderPipeline backgroundPipeline;
+    private RenderPipeline warpPipeline;
+    private RenderPipeline captureDepthPipeline;
+    private RenderPassLayout warpLayout, depthLayout;
+    private GpuSampler linear;
+    private GpuSampler nearest;
 
-    private int emptyVao;
-    private int savedVao;
-    private int historyFbo;
-    private int historyColorTex;
-    private int historyDepthTex;
+    private GpuTexture historyColor, historyDepth;
+    private GpuTextureView historyColorView, historyDepthView;
+    private int width, height;
 
-    private int width;
-    private int height;
+    private GpuBuffer grid;
+    private int gridW, gridH, gridStepPx, gridVertices;
 
-    // GPU timing. Two queries alternate so a result is read a frame after it was
-    // issued and the render thread never blocks waiting for the GPU.
-    private final int[] timerQueries = new int[2];
-    private final boolean[] timerPending = new boolean[2];
-    private boolean timerSupported;
-    private boolean timerRunning;
-    private int timerIndex;
     private double lastWarpMillis = -1.0;
 
     // ---------------------------------------------------------------- lifecycle
 
-    /** @return false if the GL side is unusable and frame generation must stay off. */
-    public boolean ensureReady(int targetWidth, int targetHeight) {
+    /** @return false if the GPU side is unusable and frame generation must stay off. */
+    public boolean ensureReady(RenderTarget target) {
         if (broken) return false;
-
-        if (!initialised) {
-            try {
-                captureProgram = GlProgram.compile("framegen:capture",
-                        Shaders.FULLSCREEN_VS, Shaders.CAPTURE_FS, "outColor", "outDepth");
-                backgroundProgram = GlProgram.compile("framegen:background",
-                        Shaders.FULLSCREEN_VS, Shaders.BACKGROUND_FS, "outColor");
-                warpProgram = GlProgram.compile("framegen:warp",
-                        Shaders.WARP_VS, Shaders.WARP_FS, "outColor");
-                emptyVao = GL30.glGenVertexArrays();
-                timerSupported = GL.getCapabilities().OpenGL33;
-                if (timerSupported) {
-                    timerQueries[0] = GL15.glGenQueries();
-                    timerQueries[1] = GL15.glGenQueries();
-                }
-                initialised = true;
-            } catch (RuntimeException e) {
-                FrameGen.LOGGER.error("FrameGen: shader setup failed, frame generation disabled", e);
-                disposeInternal();
-                broken = true;
-                return false;
+        int w = target.width, h = target.height;
+        if (w <= 0 || h <= 0 || target.getColorTexture() == null || target.getDepthTexture() == null) return false;
+        try {
+            GpuDevice device = RenderSystem.getDevice();
+            if (backgroundPipeline == null) createPipelines(device);
+            if (historyColor == null || w != width || h != height
+                    || historyColor.getFormat() != target.getColorTexture().getFormat()) {
+                allocateHistory(device, target, w, h);
             }
+            return true;
+        } catch (Throwable t) {
+            FrameGen.LOGGER.error("FrameGen: GPU setup failed, frame generation disabled", t);
+            dispose();
+            broken = true;
+            return false;
         }
-
-        if (targetWidth <= 0 || targetHeight <= 0) return false;
-
-        if (historyFbo == 0 || targetWidth != width || targetHeight != height) {
-            try {
-                allocateHistory(targetWidth, targetHeight);
-            } catch (RuntimeException e) {
-                FrameGen.LOGGER.error("FrameGen: history framebuffer setup failed, frame generation disabled", e);
-                disposeInternal();
-                broken = true;
-                return false;
-            }
-        }
-        return true;
     }
 
-    private void allocateHistory(int newWidth, int newHeight) {
+    private void createPipelines(GpuDevice device) {
+        BindGroupLayout layout = BindGroupLayout.builder()
+                .withUniform("HistColor", UniformType.COMBINED_IMAGE_SAMPLER)
+                .withUniform("HistDepth", UniformType.COMBINED_IMAGE_SAMPLER)
+                .withUniform("WarpUniforms", UniformType.UNIFORM_BUFFER)
+                .build();
+        backgroundPipeline = RenderPipeline.builder()
+                .withLocation(Identifier.parse("framegen:pipeline/background"))
+                .withVertexShader(Identifier.parse("framegen:fullscreen"))
+                .withFragmentShader(Identifier.parse("framegen:background"))
+                .withBindGroupLayout(layout)
+                .withCull(false)
+                .withPolygonMode(PolygonMode.FILL)
+                .withColorTargetState(new ColorTargetState(Optional.empty(), ColorTargetState.WRITE_ALL))
+                .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+                .withVertexBinding(0, VertexFormat.builder(0).addAttribute("Position", GpuFormat.RGB32_FLOAT).build())
+                .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+                .build();
+        warpPipeline = RenderPipeline.builder()
+                .withLocation(Identifier.parse("framegen:pipeline/warp"))
+                .withVertexShader(Identifier.parse("framegen:warp"))
+                .withFragmentShader(Identifier.parse("framegen:warp"))
+                .withBindGroupLayout(layout)
+                .withCull(false)
+                .withPolygonMode(PolygonMode.FILL)
+                .withColorTargetState(new ColorTargetState(Optional.empty(), ColorTargetState.WRITE_ALL))
+                // reverse Z: the nearer triangle has the larger depth
+                .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN, true))
+                .withVertexBinding(0, VertexFormat.builder(0).addAttribute("GridUv", GpuFormat.RG32_FLOAT).build())
+                .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+                .build();
+        captureDepthPipeline = RenderPipeline.builder()
+                .withLocation(Identifier.parse("framegen:pipeline/capture_depth"))
+                .withVertexShader(Identifier.parse("framegen:fullscreen"))
+                .withFragmentShader(Identifier.parse("framegen:capture_depth"))
+                .withBindGroupLayout(BindGroupLayout.builder()
+                        .withUniform("MainDepth", UniformType.COMBINED_IMAGE_SAMPLER)
+                        .build())
+                .withCull(false)
+                .withPolygonMode(PolygonMode.FILL)
+                .withColorTargetState(new ColorTargetState(Optional.empty(), ColorTargetState.WRITE_ALL))
+                .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+                .withVertexBinding(0, VertexFormat.builder(0).addAttribute("Position", GpuFormat.RGB32_FLOAT).build())
+                .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+                .build();
+        linear = device.createSampler(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty());
+        nearest = device.createSampler(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty());
+    }
+
+    private void allocateHistory(GpuDevice device, RenderTarget target, int w, int h) {
         releaseHistory();
-
-        width = newWidth;
-        height = newHeight;
-
-        historyColorTex = createTexture(GL11.GL_RGBA8, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, GL11.GL_LINEAR);
-        historyDepthTex = createTexture(GL30.GL_R32F, GL11.GL_RED, GL11.GL_FLOAT, GL11.GL_NEAREST);
-
-        int previousFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
-
-        historyFbo = GL30.glGenFramebuffers();
-        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, historyFbo);
-        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
-                GL11.GL_TEXTURE_2D, historyColorTex, 0);
-        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT1,
-                GL11.GL_TEXTURE_2D, historyDepthTex, 0);
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            IntBuffer targets = stack.ints(GL30.GL_COLOR_ATTACHMENT0, GL30.GL_COLOR_ATTACHMENT1);
-            GL20.glDrawBuffers(targets);
-        }
-
-        int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
-        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, previousFbo);
-
-        if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
-            throw new IllegalStateException("history framebuffer incomplete: 0x" + Integer.toHexString(status));
-        }
-    }
-
-    private int createTexture(int internalFormat, int format, int type, int filter) {
-        int tex = GL11.glGenTextures();
-        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
-        GlStateManager._bindTexture(tex);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, filter);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, filter);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_BASE_LEVEL, 0);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
-        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, (java.nio.ByteBuffer) null);
-        GlStateManager._bindTexture(0);
-        return tex;
+        int usage = GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_RENDER_ATTACHMENT;
+        historyColor = device.createTexture("framegen_history_color", usage, target.getColorTexture().getFormat(), w, h, 1, 1);
+        // depth is kept as an R32 colour image, written by a shader pass (a depth-to-depth copy isn't guaranteed)
+        historyDepth = device.createTexture("framegen_history_depth", usage, GpuFormat.R32_FLOAT, w, h, 1, 1);
+        historyColorView = device.createTextureView(historyColor);
+        historyDepthView = device.createTextureView(historyDepth);
+        width = w;
+        height = h;
+        warpLayout = RenderPassLayout.simple("FrameGen warp", target.getColorTexture().getFormat(), target.getDepthTexture().getFormat());
+        depthLayout = RenderPassLayout.simple("FrameGen history depth", GpuFormat.R32_FLOAT);
     }
 
     private void releaseHistory() {
-        if (historyFbo != 0) {
-            GL30.glDeleteFramebuffers(historyFbo);
-            historyFbo = 0;
-        }
-        if (historyColorTex != 0) {
-            GL11.glDeleteTextures(historyColorTex);
-            historyColorTex = 0;
-        }
-        if (historyDepthTex != 0) {
-            GL11.glDeleteTextures(historyDepthTex);
-            historyDepthTex = 0;
-        }
+        if (historyColorView != null) historyColorView.close();
+        if (historyDepthView != null) historyDepthView.close();
+        if (historyColor != null) historyColor.close();
+        if (historyDepth != null) historyDepth.close();
+        historyColorView = historyDepthView = null;
+        historyColor = historyDepth = null;
     }
 
-    private void disposeInternal() {
-        releaseHistory();
-        if (captureProgram != null) { captureProgram.close(); captureProgram = null; }
-        if (backgroundProgram != null) { backgroundProgram.close(); backgroundProgram = null; }
-        if (warpProgram != null) { warpProgram.close(); warpProgram = null; }
-        if (emptyVao != 0) { GL30.glDeleteVertexArrays(emptyVao); emptyVao = 0; }
-        if (timerSupported) {
-            for (int i = 0; i < timerQueries.length; i++) {
-                if (timerQueries[i] != 0) GL15.glDeleteQueries(timerQueries[i]);
-                timerQueries[i] = 0;
-                timerPending[i] = false;
-            }
-            timerSupported = false;
-            timerRunning = false;
+    /** The grid: two triangles per cell, as texture coordinates; rebuilt when the size or step changes. */
+    private void ensureGrid(int step) {
+        if (grid != null && gridW == width && gridH == height && gridStepPx == step) return;
+        if (grid != null) {
+            GpuBuffer old = grid;
+            RenderSystem.queueFencedTask(old::close);
+            grid = null;
         }
-        initialised = false;
+        int gx = Math.max(1, (width + step - 1) / step);
+        int gy = Math.max(1, (height + step - 1) / step);
+        int vertices = gx * gy * 6;
+        ByteBuffer data = MemoryUtil.memAlloc(vertices * 8);
+        try {
+            float[][] corner = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+            for (int y = 0; y < gy; y++) {
+                for (int x = 0; x < gx; x++) {
+                    for (float[] c : corner) {
+                        data.putFloat(Math.min(1f, (x + c[0]) / gx)).putFloat(Math.min(1f, (y + c[1]) / gy));
+                    }
+                }
+            }
+            data.flip();
+            grid = RenderSystem.getDevice().createBuffer(() -> "FrameGen warp grid", GpuBuffer.USAGE_VERTEX, data);
+        } finally {
+            MemoryUtil.memFree(data);
+        }
+        gridW = width;
+        gridH = height;
+        gridStepPx = step;
+        gridVertices = vertices;
     }
 
     public void dispose() {
-        disposeInternal();
+        releaseHistory();
+        if (grid != null) {
+            GpuBuffer old = grid;
+            RenderSystem.queueFencedTask(old::close);
+            grid = null;
+        }
         broken = false;
     }
 
     // ------------------------------------------------------------------ passes
 
-    /** Copies the current world image and its depth into the history buffers. */
+    /** Copies the main target's colour and depth (world drawn, hand not yet) into the history. */
     public void capture(RenderTarget source) {
-        int previousFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
-        int viewportX;
-        int viewportY;
-        int viewportW;
-        int viewportH;
+        CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
+        encoder.copyTextureToTexture(source.getColorTexture(), historyColor, 0, 0, 0, 0, 0, width, height);
+        GpuBufferSlice quad;
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            IntBuffer viewport = stack.mallocInt(4);
-            GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
-            viewportX = viewport.get(0);
-            viewportY = viewport.get(1);
-            viewportW = viewport.get(2);
-            viewportH = viewport.get(3);
+            quad = encoder.transientMemory().uploadGpu(quad(stack), 16, GpuBuffer.USAGE_VERTEX);
         }
+        try (RenderPass pass = encoder.createRenderPass(() -> "FrameGen history depth", depthLayout, historyDepthView, Optional.empty())) {
+            pass.setPipeline(RenderSystem.getCompiledPipeline(captureDepthPipeline, pass.activeSubpass()));
+            pass.setUniform("MainDepth", source.getDepthTextureView(), nearest);
+            pass.setVertexBuffer(0, quad);
+            pass.draw(6, 1, 0, 0);
+        }
+    }
 
-        beginOffscreenState();
-
-        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, historyFbo);
-        GlStateManager._viewport(0, 0, width, height);
-
-        captureProgram.use();
-        bindTexture(UNIT_COLOR, source.getColorTextureId());
-        bindTexture(UNIT_DEPTH, source.getDepthTextureId());
-        captureProgram.setInt("uSrcColor", UNIT_COLOR);
-        captureProgram.setInt("uSrcDepth", UNIT_DEPTH);
-
-        GlDiag.staticInfo(width, height, historyColorTex, historyDepthTex, historyFbo);
-        GlDiag.state("capture");
-        GlDiag.errors("capture/before");
-
-        GL30.glBindVertexArray(emptyVao);
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
-
-        GlDiag.errors("capture/after");
-
-        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, previousFbo);
-        GlStateManager._viewport(viewportX, viewportY, viewportW, viewportH);
-        restoreVanillaState();
+    private static ByteBuffer quad(MemoryStack stack) {
+        ByteBuffer vb = stack.malloc(6 * 3 * 4);
+        float[][] q = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+        for (float[] v : q) vb.putFloat(v[0]).putFloat(v[1]).putFloat(0f);
+        vb.flip();
+        return vb;
     }
 
     /**
-     * Draws a synthesised frame into the currently bound render target.
+     * Draws a synthesised frame into the main target (colour and depth).
      *
-     * @param prevViewProjection    view-projection of the captured frame
-     * @param prevInvViewProjection its inverse
-     * @param viewProjection        view-projection of the frame being synthesised
-     * @param invViewProjection     its inverse
-     * @param deltaX                capturedCameraPos - currentCameraPos, world space
+     * @param deltaX capturedCameraPos - currentCameraPos, world space
      */
-    public void warp(Matrix4f prevViewProjection,
-                     Matrix4f prevInvViewProjection,
-                     Matrix4f viewProjection,
-                     Matrix4f invViewProjection,
+    public void warp(RenderTarget target,
+                     Matrix4f prevViewProjection, Matrix4f prevInvViewProjection,
+                     Matrix4f viewProjection, Matrix4f invViewProjection,
                      float deltaX, float deltaY, float deltaZ,
-                     int gridStep, float edgeThreshold, float nearLock,
-                     float near, float far, float sharpen,
+                     int gridStep, float edgeThreshold, float sharpen,
                      boolean passthrough, boolean tint, boolean debugDepth) {
+        long t0 = System.nanoTime();
+        GpuDevice device = RenderSystem.getDevice();
+        CommandEncoder encoder = device.createCommandEncoder();
+        GpuTextureView color = target.getColorTextureView();
+        GpuTextureView depth = target.getDepthTextureView();
+        boolean gridPass = !(passthrough && !debugDepth);
+        if (gridPass) ensureGrid(Math.max(1, gridStep));
 
-        beginTimer();
-        beginOffscreenState();
-
-        bindTexture(UNIT_COLOR, historyColorTex);
-        bindTexture(UNIT_DEPTH, historyDepthTex);
-        GL30.glBindVertexArray(emptyVao);
-
-        // Pass 1 -- rotation-only background, fills every pixel, writes no depth.
-        RenderSystem.disableDepthTest();
-        RenderSystem.depthMask(false);
-        backgroundProgram.use();
-        backgroundProgram.setInt("uHistColor", UNIT_COLOR);
-        backgroundProgram.setInt("uHistDepth", UNIT_DEPTH);
-        backgroundProgram.setMatrix("uNewInvVP", invViewProjection);
-        backgroundProgram.setMatrix("uPrevVP", prevViewProjection);
-        backgroundProgram.setMatrix("uPrevInvVP", prevInvViewProjection);
-        backgroundProgram.setMatrix("uNewVP", viewProjection);
-        backgroundProgram.setVec3("uDeltaPos", deltaX, deltaY, deltaZ);
-        backgroundProgram.setFloat("uDebugDepth", debugDepth ? 1.0f : 0.0f);
-        backgroundProgram.setFloat("uPassthrough", passthrough && !debugDepth ? 1.0f : 0.0f);
-        backgroundProgram.setFloat("uNearLock", nearLock);
-        backgroundProgram.setVec2("uNearFar", near, far);
-
-        GlDiag.state("warp/background");
-        GlDiag.errors("warp/background-before");
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
-        GlDiag.errors("warp/background-after");
-
-        // A pixel-exact passthrough needs no parallax pass at all, which also
-        // makes a motionless camera the cheapest case rather than the same
-        // price as a moving one.
-        if (passthrough && !debugDepth) {
-            GlDiag.frameInfo(0, 0, near, far, deltaX, deltaY, deltaZ, true, debugDepth);
-            restoreVanillaState();
-            endTimer();
-            GlDiag.endFrame();
-            return;
+        GpuBufferSlice uniforms, quad;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            ByteBuffer ub = stack.calloc(320);
+            prevInvViewProjection.get(0, ub);
+            viewProjection.get(64, ub);
+            invViewProjection.get(128, ub);
+            prevViewProjection.get(192, ub);
+            ub.putFloat(256, deltaX).putFloat(260, deltaY).putFloat(264, deltaZ).putFloat(268, edgeThreshold);
+            ub.putFloat(272, sharpen).putFloat(276, passthrough && !debugDepth ? 1f : 0f)
+                    .putFloat(280, tint ? 0.35f : 0f).putFloat(284, debugDepth ? 1f : 0f);
+            float gx = Math.max(1, (width + gridStep - 1) / Math.max(1, gridStep));
+            float gy = Math.max(1, (height + gridStep - 1) / Math.max(1, gridStep));
+            ub.putFloat(288, 1f / width).putFloat(292, 1f / height).putFloat(296, 1f / gx).putFloat(300, 1f / gy);
+            uniforms = encoder.transientMemory().uploadGpu(ub, 256, GpuBuffer.USAGE_UNIFORM);
+            quad = encoder.transientMemory().uploadGpu(quad(stack), 16, GpuBuffer.USAGE_VERTEX);
         }
 
-        // Pass 2 -- parallax-correct grid warp, depth tested against itself.
-        int gridX = Math.max(1, (width + gridStep - 1) / gridStep);
-        int gridY = Math.max(1, (height + gridStep - 1) / gridStep);
-
-        RenderSystem.depthMask(true);
-        // Vanilla clears depth before the level render; do it ourselves anyway so
-        // the grid pass can rely on a known starting state.
-        GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
-        RenderSystem.enableDepthTest();
-        RenderSystem.depthFunc(GL11.GL_LESS);
-
-        warpProgram.use();
-        warpProgram.setInt("uHistColor", UNIT_COLOR);
-        warpProgram.setInt("uHistDepth", UNIT_DEPTH);
-        warpProgram.setMatrix("uPrevInvVP", prevInvViewProjection);
-        warpProgram.setMatrix("uNewVP", viewProjection);
-        warpProgram.setVec3("uDeltaPos", deltaX, deltaY, deltaZ);
-        warpProgram.setIVec2("uGrid", gridX, gridY);
-        warpProgram.setFloat("uEdgeThreshold", edgeThreshold);
-        warpProgram.setFloat("uNearLock", nearLock);
-        warpProgram.setVec2("uNearFar", near, far);
-        warpProgram.setFloat("uTint", tint ? 0.35f : 0.0f);
-        warpProgram.setFloat("uSharpen", sharpen);
-        warpProgram.setVec2("uTexel", 1.0f / Math.max(1, width), 1.0f / Math.max(1, height));
-        warpProgram.setFloat("uDebugDepth", debugDepth ? 1.0f : 0.0f);
-
-        GlDiag.frameInfo(gridX, gridY, near, far, deltaX, deltaY, deltaZ, false, debugDepth);
-        GlDiag.state("warp/grid");
-        GlDiag.errors("warp/grid-before");
-        GL31.glDrawArraysInstanced(GL11.GL_TRIANGLES, 0, gridX * 6, gridY);
-        GlDiag.errors("warp/grid-after");
-
-        // Hand the depth buffer back the way vanilla would have left it. We only
-        // needed depth to resolve occlusion between warp triangles; leaving world
-        // depth behind makes everything drawn afterwards depth-test against stale
-        // geometry. Vanilla hides that by clearing depth before the held item --
-        // but under Iris the held item is drawn inside the render we cancelled, so
-        // that clear never happens and hotbar item faces start popping in and out.
-        RenderSystem.depthMask(true);
-        GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
-
-        restoreVanillaState();
-        endTimer();
-        GlDiag.endFrame();
-    }
-
-    // ------------------------------------------------------------------- timing
-
-    private void beginTimer() {
-        if (!timerSupported) return;
-        try {
-            if (timerPending[timerIndex]) {
-                if (GL15.glGetQueryObjecti(timerQueries[timerIndex], GL15.GL_QUERY_RESULT_AVAILABLE) == GL11.GL_FALSE) {
-                    return;
-                }
-                long nanos = GL33.glGetQueryObjecti64(timerQueries[timerIndex], GL15.GL_QUERY_RESULT);
-                lastWarpMillis = nanos / 1_000_000.0;
-                timerPending[timerIndex] = false;
+        // Pass 1 -- rotation-only background: fills every pixel, no depth. Also clears the main depth to far (reverse
+        // Z: 0) for the grid pass, and leaves it valid for what follows (hand, post effects).
+        try (RenderPass pass = encoder.createRenderPass(() -> "FrameGen background", warpLayout, color, Optional.empty(),
+                depth, OptionalDouble.of(0.0))) {
+            pass.setPipeline(RenderSystem.getCompiledPipeline(backgroundPipeline, pass.activeSubpass()));
+            pass.setUniform("HistColor", historyColorView, linear);
+            pass.setUniform("HistDepth", historyDepthView, nearest);
+            pass.setUniform("WarpUniforms", uniforms);
+            pass.setVertexBuffer(0, quad);
+            pass.draw(6, 1, 0, 0);
+            // Pass 2 -- parallax-correct grid warp, depth tested against itself. A pixel-exact passthrough (camera
+            // didn't move) needs none of it.
+            if (gridPass) {
+                pass.setPipeline(RenderSystem.getCompiledPipeline(warpPipeline, pass.activeSubpass()));
+                pass.setUniform("HistColor", historyColorView, linear);
+                pass.setUniform("HistDepth", historyDepthView, nearest);
+                pass.setUniform("WarpUniforms", uniforms);
+                pass.setVertexBuffer(0, grid.slice());
+                pass.draw(gridVertices, 1, 0, 0);
             }
-            GL15.glBeginQuery(GL33.GL_TIME_ELAPSED, timerQueries[timerIndex]);
-            timerRunning = true;
-        } catch (Throwable t) {
-            timerSupported = false;
-            timerRunning = false;
         }
+        lastWarpMillis = (System.nanoTime() - t0) / 1_000_000.0; // CPU submit time (GPU time not measured yet)
     }
 
-    private void endTimer() {
-        if (!timerRunning) return;
-        timerRunning = false;
-        try {
-            GL15.glEndQuery(GL33.GL_TIME_ELAPSED);
-            timerPending[timerIndex] = true;
-            timerIndex = (timerIndex + 1) % timerQueries.length;
-        } catch (Throwable t) {
-            timerSupported = false;
-        }
-    }
-
-    /** @return GPU milliseconds spent in the last timed warp, or -1 if unknown. */
+    /** @return milliseconds spent submitting the last warp, or -1 if unknown. */
     public double getLastWarpMillis() {
         return lastWarpMillis;
-    }
-
-    // ------------------------------------------------------------------- state
-
-    private void beginOffscreenState() {
-        // Minecraft runs on a core profile, where vertex array object 0 does not
-        // exist. Binding it makes every following draw fail with
-        // GL_INVALID_OPERATION "Array object is not active" -- ours and vanilla's
-        // alike. Remember what was bound and put it back instead.
-        savedVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
-
-        RenderSystem.disableBlend();
-        RenderSystem.disableCull();
-        RenderSystem.disableScissor();
-        RenderSystem.disableDepthTest();
-        RenderSystem.depthMask(false);
-        RenderSystem.colorMask(true, true, true, true);
-    }
-
-    /** Puts state back to the baseline vanilla re-establishes before its own draws. */
-    private void restoreVanillaState() {
-        GL30.glBindVertexArray(savedVao);
-        GL20.glUseProgram(0);
-        RenderSystem.enableDepthTest();
-        RenderSystem.depthFunc(GL11.GL_LEQUAL);
-        RenderSystem.depthMask(true);
-        RenderSystem.disableBlend();
-        RenderSystem.enableCull();
-        RenderSystem.colorMask(true, true, true, true);
-        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
-    }
-
-    private void bindTexture(int unit, int texture) {
-        GlStateManager._activeTexture(GL13.GL_TEXTURE0 + unit);
-        GlStateManager._bindTexture(texture);
     }
 
     public int getWidth() {

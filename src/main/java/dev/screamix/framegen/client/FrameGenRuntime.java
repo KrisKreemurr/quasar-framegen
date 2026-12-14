@@ -1,6 +1,7 @@
 /*
  * FrameGen -- frame generation for Minecraft via depth reprojection.
  * Copyright (C) 2026 Screamix
+ * Vulkan / Minecraft 26.4 port for Quasar MC (2026).
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -18,24 +19,26 @@
 package dev.screamix.framegen.client;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.platform.Lighting;
 import dev.screamix.framegen.FrameGenConfig;
-import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 
+import java.util.Locale;
+
 /**
- * Decides, once per frame, whether the world gets rendered for real or
- * synthesised from the previous frame -- and owns the history matrices.
+ * Decides, once per frame, whether the world gets rendered for real or synthesised from the previous frame, and owns
+ * the history matrices.
  *
- * The whole design is extrapolation, never interpolation: a synthesised frame
- * is built from the *past* frame warped into the *current* camera. Nothing is
- * ever held back, so this adds no input latency. Camera motion is fully
- * responsive on synthesised frames; only world animation (entities, particles,
- * water) runs at the real frame rate.
+ * <p>The whole design is extrapolation, never interpolation: a synthesised frame is built from the <i>past</i> frame
+ * warped into the <i>current</i> camera. Nothing is ever held back, so this adds no input latency. Camera motion is
+ * fully responsive on synthesised frames; world animation (entities, particles, water) runs at the real frame rate.</p>
+ *
+ * <p>Minecraft 26.4 splits a frame into extract (game state into render states) and render. A synthesised frame skips
+ * both halves of the level: {@link #decide} at the level extract (no culling, no entity extraction) and the level
+ * render itself, replaced by {@link #generate}. The HUD, the hand and post effects still run.</p>
  */
 public final class FrameGenRuntime {
 
@@ -43,10 +46,8 @@ public final class FrameGenRuntime {
 
     private static final Matrix4f prevViewProjection = new Matrix4f();
     private static final Matrix4f prevInvViewProjection = new Matrix4f();
-
     private static final Matrix4f scratchViewProjection = new Matrix4f();
     private static final Matrix4f scratchInvViewProjection = new Matrix4f();
-
     private static final float[] matrixA = new float[16];
     private static final float[] matrixB = new float[16];
 
@@ -55,183 +56,122 @@ public final class FrameGenRuntime {
     private static boolean currentFrameGenerated = false;
     private static int consecutiveGenerated = 0;
 
-    private static double prevCamX;
-    private static double prevCamY;
-    private static double prevCamZ;
+    private static double prevCamX, prevCamY, prevCamZ;
     private static long prevCaptureNanos;
-    private static float prevYaw;
-    private static float prevPitch;
+    private static float prevYaw, prevPitch;
     private static Object historyLevel;
-    private static boolean chunkStreamingBroken;
 
     private static long statWindowStart;
-    private static int realFramesInWindow;
-    private static int generatedFramesInWindow;
-    private static int realFps;
-    private static int generatedFps;
+    private static int realFramesInWindow, generatedFramesInWindow;
+    private static int realFps, generatedFps;
+    private static double warpMsSum;
+    private static double warpMsShown = -1;
 
     private FrameGenRuntime() {}
 
     // ------------------------------------------------------------------- hooks
 
     /**
-     * Called at the head of LevelRenderer#renderLevel.
-     *
-     * @return true when this frame was synthesised and the vanilla world render
-     *         must be skipped entirely.
+     * Level extract (GameRenderer.extract, the camera already extracted for this frame): decides whether this frame
+     * is synthesised. @return true = skip the level extract and the level render.
      */
-    public static boolean tryGenerateFrame(Camera camera, Matrix4f modelView, Matrix4f projection) {
+    public static boolean decide(CameraRenderState camera) {
         currentFrameGenerated = false;
-
-        if (!isEnabled() || isSuppressedByShaders()) {
+        tickStats();
+        if (!isEnabled()) {
             historyValid = false;
             return false;
         }
-
         Minecraft mc = Minecraft.getInstance();
-
-        if (!historyValid) return false;
+        if (!historyValid || camera == null || !camera.initialized || camera.pos == null) return false;
         if (historyLevel != mc.level) {
             historyValid = false;
             return false;
         }
-        if (FrameGenConfig.pauseWithScreen() && mc.screen != null) return false;
+        if (FrameGenConfig.pauseWithScreen() && mc.gui.screen() != null) return false;
         if (consecutiveGenerated >= FrameGenConfig.generatedPerReal()) return false;
 
-        RenderTarget target = mc.getMainRenderTarget();
+        RenderTarget target = mc.gameRenderer.mainRenderTarget();
         if (target.width != RENDERER.getWidth() || target.height != RENDERER.getHeight()) {
-            // Resolution changed: the history no longer matches the screen.
-            historyValid = false;
-            RENDERER.ensureReady(target.width, target.height);
+            historyValid = false; // resolution changed: the history no longer matches the screen
             return false;
         }
-        if (!RENDERER.ensureReady(target.width, target.height)) return false;
 
-        Vec3 camPos = camera.getPosition();
-        double dx = prevCamX - camPos.x;
-        double dy = prevCamY - camPos.y;
-        double dz = prevCamZ - camPos.z;
+        Vec3 camPos = camera.pos;
+        double dx = prevCamX - camPos.x, dy = prevCamY - camPos.y, dz = prevCamZ - camPos.z;
         double jump = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (jump > FrameGenConfig.maxCameraJump()) {
-            // Teleport, dimension change, spectator snap -- nothing sane to warp.
-            historyValid = false;
+            historyValid = false; // teleport, dimension change, spectator snap: nothing sane to warp
             return false;
         }
-
-        // Optional: hand the whole frame budget back to the real renderer while
-        // actually travelling. Translation is both where reprojection artefacts
-        // live and where chunk streaming matters most, so this trades frame rate
-        // for a clean, fast-loading world exactly when it is worth it.
+        // optionally hand frames back to the real renderer while travelling fast
         double pauseSpeed = FrameGenConfig.pauseAboveSpeed();
         if (pauseSpeed > 0.0D && prevCaptureNanos != 0L) {
             double seconds = (System.nanoTime() - prevCaptureNanos) / 1_000_000_000.0D;
-            if (seconds > 1.0E-6D && jump / seconds > pauseSpeed) {
-                return false;
-            }
+            if (seconds > 1.0E-6D && jump / seconds > pauseSpeed) return false;
         }
-
-        // Rotation opens a strip of screen the captured frame never contained.
-        // Nothing can fill it correctly, so bound how much of it we are willing to
-        // invent before handing the frame back to the real renderer.
+        // rotation opens a strip of screen the captured frame never contained: bound how much of it we invent
         double maxTurn = FrameGenConfig.maxCameraTurn();
         if (maxTurn > 0.0D) {
-            float yawDelta = Math.abs(Mth.wrapDegrees(camera.getYRot() - prevYaw));
-            float pitchDelta = Math.abs(camera.getXRot() - prevPitch);
-            if (Math.max(yawDelta, pitchDelta) > maxTurn) {
-                return false;
-            }
-        }
-
-        scratchViewProjection.set(projection).mul(modelView);
-        scratchInvViewProjection.set(scratchViewProjection).invert();
-
-        RENDERER.warp(
-                prevViewProjection,
-                prevInvViewProjection,
-                scratchViewProjection,
-                scratchInvViewProjection,
-                (float) dx, (float) dy, (float) dz,
-                FrameGenConfig.gridStep(),
-                (float) FrameGenConfig.edgeThreshold(),
-                // Only shader pipelines bake the held item into the world image;
-                // vanilla draws it after our capture, so nothing needs pinning.
-                IrisCompat.isShaderPackActive() ? (float) FrameGenConfig.screenLockDistance() : 0.0f,
-                nearPlane(projection), farPlane(projection),
-                (float) FrameGenConfig.sharpness(),
-                jump == 0.0D && sameTransform(prevViewProjection, scratchViewProjection),
-                FrameGenConfig.debugTint(),
-                FrameGenConfig.debugDepth());
-
-        // LevelRenderer#renderLevel normally sets up the directional lighting used
-        // for item rendering, and the GUI phase later replaces it with the flat
-        // 3D-item setup. Skipping the world render leaves the held item lit by the
-        // GUI setup, so it visibly flickers every other frame. Restore it here.
-        // Only vanilla draws anything with level lighting after this point (the
-        // held item). Under a shader pack the item is already baked into the frame
-        // we just warped, so touching lighting there would only add asymmetry.
-        if (!IrisCompat.isShaderPackActive()) {
-            restoreLevelLighting(mc);
+            float yawDelta = Math.abs(Mth.wrapDegrees(camera.yRot - prevYaw));
+            float pitchDelta = Math.abs(camera.xRot - prevPitch);
+            if (Math.max(yawDelta, pitchDelta) > maxTurn) return false;
         }
 
         currentFrameGenerated = true;
-        consecutiveGenerated++;
-        generatedFramesInWindow++;
-        tickStats();
         return true;
     }
 
-    /** Called at the tail of LevelRenderer#renderLevel -- real frames only. */
-    public static void captureFrame(Camera camera, Matrix4f modelView, Matrix4f projection) {
-        if (currentFrameGenerated) {
-            // Defensive: the head hook cancelled, so this should be unreachable.
-            currentFrameGenerated = false;
-            return;
-        }
-
-        realFramesInWindow++;
-        tickStats();
-
-        if (!isEnabled() || isSuppressedByShaders()) {
-            historyValid = false;
-            return;
-        }
-
+    /**
+     * GameRenderer.renderLevel on a synthesised frame, in place of the level render: warps the last real frame into
+     * the current camera. @param projection the level projection as renderLevel builds it (bobbing included)
+     */
+    public static void generate(CameraRenderState camera, Matrix4f projection) {
         Minecraft mc = Minecraft.getInstance();
-        RenderTarget target = mc.getMainRenderTarget();
-        if (!RENDERER.ensureReady(target.width, target.height)) {
+        RenderTarget target = mc.gameRenderer.mainRenderTarget();
+        if (!RENDERER.ensureReady(target)) return;
+        Vec3 camPos = camera.pos;
+        float dx = (float) (prevCamX - camPos.x), dy = (float) (prevCamY - camPos.y), dz = (float) (prevCamZ - camPos.z);
+        scratchViewProjection.set(projection).mul(camera.viewRotationMatrix);
+        scratchInvViewProjection.set(scratchViewProjection).invert();
+        boolean still = dx == 0f && dy == 0f && dz == 0f && sameTransform(prevViewProjection, scratchViewProjection);
+        RENDERER.warp(target, prevViewProjection, prevInvViewProjection, scratchViewProjection, scratchInvViewProjection,
+                dx, dy, dz, FrameGenConfig.gridStep(), (float) FrameGenConfig.edgeThreshold(),
+                (float) FrameGenConfig.sharpness(), still, FrameGenConfig.debugTint(), FrameGenConfig.debugDepth());
+        warpMsSum += RENDERER.getLastWarpMillis();
+        consecutiveGenerated++;
+        generatedFramesInWindow++;
+    }
+
+    /** GameRenderer.render3dHud HEAD on a real frame: world drawn, hand not yet. */
+    public static void captureFrame(CameraRenderState camera, Matrix4f projection) {
+        if (currentFrameGenerated) return; // the hand of a synthesised frame
+        realFramesInWindow++;
+        if (!isEnabled()) {
             historyValid = false;
             return;
         }
-
+        Minecraft mc = Minecraft.getInstance();
+        RenderTarget target = mc.gameRenderer.mainRenderTarget();
+        if (!RENDERER.ensureReady(target)) {
+            historyValid = false;
+            return;
+        }
         RENDERER.capture(target);
-
-        prevViewProjection.set(projection).mul(modelView);
+        prevViewProjection.set(projection).mul(camera.viewRotationMatrix);
         prevInvViewProjection.set(prevViewProjection).invert();
-
-        Vec3 camPos = camera.getPosition();
-        prevCamX = camPos.x;
-        prevCamY = camPos.y;
-        prevCamZ = camPos.z;
+        prevCamX = camera.pos.x;
+        prevCamY = camera.pos.y;
+        prevCamZ = camera.pos.z;
         prevCaptureNanos = System.nanoTime();
-        prevYaw = camera.getYRot();
-        prevPitch = camera.getXRot();
-
+        prevYaw = camera.yRot;
+        prevPitch = camera.xRot;
         historyLevel = mc.level;
         historyValid = true;
         consecutiveGenerated = 0;
     }
 
-    /**
-     * Recovers the near/far planes from a standard OpenGL perspective matrix:
-     * m22 = -(f+n)/(f-n) and m32 = -2fn/(f-n), so m32/(m22-1) = n and
-     * m32/(m22+1) = f. Used only to linearise depth for silhouette detection, so
-     * a nonsensical matrix degrades that heuristic rather than the warp itself.
-     */
-    /**
-     * True when the two view-projections are identical to within float noise. If
-     * they are, and the camera has not moved, the previous frame is exactly the
-     * frame we would render, so it can be handed back untouched.
-     */
+    /** True when the two view-projections are identical to within float noise. */
     private static boolean sameTransform(Matrix4f a, Matrix4f b) {
         a.get(matrixA);
         b.get(matrixB);
@@ -241,43 +181,10 @@ public final class FrameGenRuntime {
         return true;
     }
 
-    private static float nearPlane(Matrix4f projection) {
-        float denominator = projection.m22() - 1.0f;
-        if (Math.abs(denominator) < 1.0E-6f) return 0.05f;
-        float near = projection.m32() / denominator;
-        return near > 0.0f && Float.isFinite(near) ? near : 0.05f;
-    }
-
-    private static float farPlane(Matrix4f projection) {
-        float denominator = projection.m22() + 1.0f;
-        if (Math.abs(denominator) < 1.0E-6f) return 1000.0f;
-        float far = projection.m32() / denominator;
-        return far > 0.0f && Float.isFinite(far) ? far : 1000.0f;
-    }
-
-    private static void restoreLevelLighting(Minecraft mc) {
-        ClientLevel level = mc.level;
-        if (level != null && level.effects().constantAmbientLight()) {
-            Lighting.setupNetherLevel();
-        } else {
-            Lighting.setupLevel();
-        }
-    }
-
     // ------------------------------------------------------------------- state
 
     public static boolean isEnabled() {
         return runtimeEnabled && FrameGenConfig.enabled();
-    }
-
-    /**
-     * True when a shader pack is driving the world render and the configured
-     * policy is to stand down. Iris owns the very render path we cancel, so by
-     * default we let it have the frame.
-     */
-    public static boolean isSuppressedByShaders() {
-        return FrameGenConfig.shaderMode() == FrameGenConfig.ShaderMode.DISABLE
-                && IrisCompat.isShaderPackActive();
     }
 
     public static void toggle() {
@@ -290,25 +197,15 @@ public final class FrameGenRuntime {
     }
 
     public static void invalidate() {
-        HudCache.invalidate();
         historyValid = false;
         consecutiveGenerated = 0;
         historyLevel = null;
         prevCaptureNanos = 0L;
     }
 
-    public static boolean isChunkStreamingBroken() {
-        return chunkStreamingBroken;
-    }
-
-    public static void markChunkStreamingBroken() {
-        chunkStreamingBroken = true;
-    }
-
-    public static void shutdown() {
-        historyValid = false;
-        RENDERER.dispose();
-        HudCache.dispose();
+    /** True while the frame currently being drawn was synthesised, not rendered. */
+    public static boolean isSynthesisedFrame() {
+        return currentFrameGenerated && isEnabled();
     }
 
     private static void tickStats() {
@@ -320,26 +217,19 @@ public final class FrameGenRuntime {
         if (now - statWindowStart >= 1000L) {
             realFps = realFramesInWindow;
             generatedFps = generatedFramesInWindow;
+            warpMsShown = generatedFramesInWindow > 0 ? warpMsSum / generatedFramesInWindow : -1;
             realFramesInWindow = 0;
             generatedFramesInWindow = 0;
+            warpMsSum = 0;
             statWindowStart = now;
         }
     }
 
-    /** True while the frame currently being drawn was synthesised, not rendered. */
-    public static boolean isSynthesisedFrame() {
-        return currentFrameGenerated && isEnabled();
-    }
-
-    public static double getWarpMillis() {
-        return RENDERER.getLastWarpMillis();
-    }
-
-    public static int getRealFps() {
-        return realFps;
-    }
-
-    public static int getGeneratedFps() {
-        return generatedFps;
+    /** One line for the F3 screen. */
+    public static String f3Line() {
+        if (!isEnabled()) return "FrameGen: off (" + (FrameGenConfig.enabled() ? "toggled off" : "disabled in config") + ")";
+        return String.format(Locale.ROOT, "FrameGen %dx: %d real + %d generated = %d fps%s",
+                FrameGenConfig.multiplier(), realFps, generatedFps, realFps + generatedFps,
+                warpMsShown >= 0 ? String.format(Locale.ROOT, ", warp %.3f ms CPU", warpMsShown) : "");
     }
 }

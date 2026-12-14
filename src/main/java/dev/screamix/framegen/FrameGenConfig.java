@@ -30,7 +30,8 @@ import net.neoforged.neoforge.common.ModConfigSpec;
 public final class FrameGenConfig {
 
     /** Highest allowed value of {@link #generatedPerReal()} -- 7 synthesised frames = 8x. */
-    public static final int MAX_GENERATED_PER_REAL = 7;
+    // Quasar MC: up to 20x (19 generated per real frame), to see what is possible; was 7 (8x)
+    public static final int MAX_GENERATED_PER_REAL = 19;
 
     public enum ShaderMode {
         /** Stand down whenever a shader pack is active. The safe default. */

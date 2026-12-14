@@ -36,6 +36,9 @@ public final class FrameGen {
 
     public FrameGen(IEventBus modBus, ModContainer container) {
         container.registerConfig(ModConfig.Type.CLIENT, FrameGenConfig.SPEC);
+        // settings screen from the config (Mods list -> FrameGen (Quasar MC) -> Config), until our own screen is back
+        container.registerExtensionPoint(net.neoforged.neoforge.client.gui.IConfigScreenFactory.class,
+                net.neoforged.neoforge.client.gui.ConfigurationScreen::new);
 
         modBus.addListener(ClientEvents::onRegisterKeyMappings);
         // 26.4: F3 entries are a client registry, filled through the normal RegisterEvent

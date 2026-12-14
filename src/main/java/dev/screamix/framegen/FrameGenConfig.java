@@ -94,7 +94,7 @@ public final class FrameGenConfig {
         builder.comment("Frame generation behaviour").push("general");
         ENABLED = builder
                 .comment("Master switch. Also toggled in game with the FrameGen key (F9 by default).")
-                .define("enabled", true);
+                .define("enabled", false);
         GENERATED_PER_REAL = builder
                 .comment("Synthesised frames allowed after each real frame.",
                         "1 = ~2x presented frames, 3 = ~4x, 7 = ~8x.",
